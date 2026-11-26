@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.tmp
+# Never commit secrets: this repository is public.
+.env
+*.env

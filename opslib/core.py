@@ -1,0 +1,231 @@
+"""Git, compose and image operations on the Artemis directory."""
+
+import json
+import platform
+import shlex
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from .lock import ADDON_REPOS, REPO_NAMES, Lock, Repo, image_by_digest
+from .sh import OpsError, Runner
+
+PROJECT = "artemis"
+PROFILE = "not-arm"
+ARTEMIS_LATEST = "certpl/artemis:latest"
+COMPOSE_TIMEOUT = 900  # seconds; `up` of ~60 services can take a while on a slow server
+
+
+@dataclass
+class Checkout:
+    repo: Repo
+    exists: bool
+    head: Optional[str] = None
+    dirty: str = ""  # `git status --porcelain` of tracked files
+
+    @property
+    def ok(self) -> bool:
+        return self.exists and self.head == self.repo.commit and not self.dirty
+
+    def describe(self) -> str:
+        if not self.exists:
+            return f"{self.repo.name}: missing"
+        parts = []
+        if self.head != self.repo.commit:
+            parts.append(f"at {self.head[:12] if self.head else '?'}, lock {self.repo.commit[:12]}")
+        if self.dirty:
+            parts.append("local changes: " + ", ".join(line[3:] for line in self.dirty.splitlines()))
+        return f"{self.repo.name}: " + ("; ".join(parts) if parts else "ok")
+
+
+@dataclass
+class Service:
+    name: str
+    kind: str  # "artemis" (runs the Artemis image), "build" (Artemis-modules-extra), "image" (third party)
+    image: Optional[str]
+
+
+@dataclass
+class Container:
+    name: str
+    service: str
+    image_id: str
+    status: str
+    restart_count: int
+    oneoff: bool
+
+
+class Ops:
+    def __init__(self, artemis_dir: Path, runner: Runner) -> None:
+        self.dir = artemis_dir
+        self.r = runner
+
+    # --- git -------------------------------------------------------------------------------------
+
+    def repo_dir(self, repo: Repo) -> Path:
+        return self.dir if repo.name == "Artemis" else self.dir / repo.name
+
+    def checkout_state(self, repo: Repo) -> Checkout:
+        path = self.repo_dir(repo)
+        if not (path / ".git").exists():
+            return Checkout(repo, exists=False)
+        head = self.r.run(["git", "-C", str(path), "rev-parse", "HEAD"]).stdout.strip()
+        dirty = self.r.run(["git", "-C", str(path), "status", "--porcelain", "--untracked-files=no"]).stdout.rstrip()
+        return Checkout(repo, True, head, dirty)
+
+    def checkouts(self, lock: Lock) -> List[Checkout]:
+        return [self.checkout_state(lock.repos[n]) for n in REPO_NAMES]
+
+    def clone(self, repo: Repo) -> None:
+        self.r.run(["git", "clone", repo.url, str(self.repo_dir(repo))], capture=False)
+
+    def check_out(self, repo: Repo) -> None:
+        path = str(self.repo_dir(repo))
+        have = self.r.run(["git", "-C", path, "cat-file", "-e", f"{repo.commit}^{{commit}}"], check=False)
+        if have.returncode != 0:
+            self.r.run(["git", "-C", path, "fetch", "origin"], capture=False)
+        self.r.run(["git", "-C", path, "checkout", "--quiet", "--detach", repo.commit])
+
+    def remote_url(self, path: Path) -> str:
+        return self.r.run(["git", "-C", str(path), "remote", "get-url", "origin"]).stdout.strip()
+
+    # --- environment checks ----------------------------------------------------------------------
+
+    def check_host(self) -> None:
+        if platform.machine() not in ("x86_64", "AMD64"):
+            raise OpsError(f"Artemis needs an x86_64 host (some modules are x86-only); this is {platform.machine()}")
+        if not (self.dir / "docker-compose.yaml").exists() or not (self.dir / "scripts/find_docker_compose_files").exists():
+            raise OpsError(f"{self.dir} does not look like the Artemis directory")
+        if not (self.dir / ".env").exists():
+            raise OpsError(f"{self.dir / '.env'} does not exist: copy env.example and configure it first")
+
+    def env_warnings(self, lock: Lock) -> List[str]:
+        warnings = []
+        for line in (self.dir / ".env").read_text().splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "ARTEMIS_BUILD_IMAGE" and value.strip() not in ("", lock.artemis_image):
+                warnings.append(
+                    f".env sets ARTEMIS_BUILD_IMAGE={value.strip()}; ops overrides it with {lock.artemis_image}. "
+                    "Remove it from .env."
+                )
+        return warnings
+
+    # --- compose ---------------------------------------------------------------------------------
+
+    def compose_files(self) -> List[str]:
+        out = self.r.run(
+            ["scripts/find_docker_compose_files", "--mode=production", "--docker-compose-string"], cwd=str(self.dir)
+        ).stdout
+        files = shlex.split(out)
+        if any(f.startswith("cybercover_ops/") for f in files):
+            raise OpsError("cybercover_ops must not contain a docker-compose.yml: Artemis would include it")
+        return files
+
+    def compose(self, lock: Lock) -> List[str]:
+        return ["docker", "compose", "-p", PROJECT, *self.compose_files(), "--profile", PROFILE]
+
+    def compose_env(self, lock: Lock) -> Dict[str, str]:
+        # Overrides ARTEMIS_BUILD_IMAGE from .env for compose interpolation.
+        return {"ARTEMIS_BUILD_IMAGE": lock.artemis_image}
+
+    def services(self, lock: Lock) -> List[Service]:
+        out = self.r.run(
+            [*self.compose(lock), "config", "--format", "json"], cwd=str(self.dir), env=self.compose_env(lock)
+        ).stdout
+        services = []
+        for name, svc in sorted(json.loads(out)["services"].items()):
+            image = svc.get("image")
+            if "build" in svc:
+                kind = "build"
+            elif image in (lock.artemis_image, ARTEMIS_LATEST):
+                kind = "artemis"
+            elif image and image.startswith("certpl/artemis"):
+                raise OpsError(f"Service {name} uses {image}, not the pinned Artemis image")
+            else:
+                kind = "image"
+            services.append(Service(name, kind, image))
+        return services
+
+    @staticmethod
+    def compose_image_name(service: str) -> str:
+        """The name compose gives the image of a service that has a build section and no image."""
+        return f"{PROJECT}-{service}".lower()
+
+    # --- images ----------------------------------------------------------------------------------
+
+    def image_id(self, ref: str) -> Optional[str]:
+        res = self.r.run(["docker", "image", "inspect", "-f", "{{.Id}}", ref], check=False)
+        return res.stdout.strip() if res.returncode == 0 else None
+
+    def image_layers(self, ref: str) -> List[str]:
+        out = self.r.run(["docker", "image", "inspect", "-f", "{{json .RootFS.Layers}}", ref]).stdout
+        return json.loads(out) or []
+
+    def repo_digest(self, ref: str, repository: str) -> Optional[str]:
+        res = self.r.run(["docker", "image", "inspect", "-f", "{{json .RepoDigests}}", ref], check=False)
+        if res.returncode != 0:
+            return None
+        for entry in json.loads(res.stdout) or []:
+            name, _, digest = entry.partition("@")
+            if name == repository or name == f"docker.io/{repository}" or name == f"docker.io/library/{repository}":
+                return digest
+        return None
+
+    def ensure_image(self, by_digest: str, tags: List[str]) -> None:
+        """Make sure the image is present (pulled by digest only) and carries the given tags."""
+        if self.image_id(by_digest) is None:
+            self.r.run(["docker", "pull", by_digest], capture=False)
+        for tag in tags:
+            self.r.run(["docker", "tag", by_digest, tag])
+
+    def ensure_pinned_images(self, lock: Lock, services: List[Service]) -> None:
+        # The Artemis image is also tagged `latest`: the Artemis-modules-extra Dockerfiles build FROM it.
+        self.ensure_image(lock.artemis_image_by_digest, [lock.artemis_image, ARTEMIS_LATEST])
+        for svc in services:
+            if svc.kind != "image":
+                continue
+            if svc.image not in lock.images:
+                raise OpsError(f"Image {svc.image} of service {svc.name} is not in the lock file: run ./ops pin")
+            self.ensure_image(image_by_digest(svc.image, lock.images[svc.image]), [svc.image])
+
+    def expected_image_ids(self, lock: Lock, services: List[Service]) -> Dict[str, Optional[str]]:
+        artemis = self.image_id(lock.artemis_image_by_digest)
+        expected: Dict[str, Optional[str]] = {}
+        for svc in services:
+            if svc.kind == "artemis":
+                expected[svc.name] = artemis
+            elif svc.kind == "build":
+                expected[svc.name] = self.image_id(lock.extra_image(svc.name))
+            elif svc.image in lock.images:
+                expected[svc.name] = self.image_id(image_by_digest(svc.image, lock.images[svc.image]))
+            else:
+                expected[svc.name] = None
+        return expected
+
+    # --- containers ------------------------------------------------------------------------------
+
+    def containers(self) -> List[Container]:
+        ids = self.r.run(
+            ["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={PROJECT}"]
+        ).stdout.split()
+        if not ids:
+            return []
+        data = json.loads(self.r.run(["docker", "inspect", *ids]).stdout)
+        result = []
+        for c in data:
+            labels = c.get("Config", {}).get("Labels") or {}
+            result.append(
+                Container(
+                    name=c["Name"].lstrip("/"),
+                    service=labels.get("com.docker.compose.service", "?"),
+                    image_id=c.get("Image", ""),
+                    status=c.get("State", {}).get("Status", "?"),
+                    restart_count=int(c.get("RestartCount", 0)),
+                    oneoff=labels.get("com.docker.compose.oneoff") == "True",
+                )
+            )
+        return result
+
+
+def addon(repo_name: str) -> bool:
+    return repo_name in ADDON_REPOS
