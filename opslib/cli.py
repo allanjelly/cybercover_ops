@@ -7,12 +7,14 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import lock as lockmod
+from . import proxy as proxymod
 from .core import Checkout, Ops, addon
 from .lock import CORE_REPOS, REPO_NAMES, Lock, Repo
 from .sh import OpsError, Runner
 
 OPS_DIR = Path(__file__).resolve().parent.parent
 LOCK_PATH = OPS_DIR / "cybercover.lock.json"
+LOCAL_CONF = OPS_DIR / "local.conf"  # per machine, never committed: see local.conf.example
 DEFAULT_WAIT = 180
 
 
@@ -99,7 +101,8 @@ def cmd_pin(ops: Ops, current: Optional[Lock], args: argparse.Namespace) -> int:
     draft.artemis_image_digest = digest
 
     images = {}
-    for svc in ops.services(draft):
+    # All profiles: the proxy image must be pinned even if this machine does not run the proxy.
+    for svc in ops.services(draft, all_profiles=True):
         if svc.kind != "image" or not svc.image or svc.image in images:
             continue
         repository = svc.image.rsplit(":", 1)[0] if ":" in svc.image.rsplit("/", 1)[-1] else svc.image
@@ -171,6 +174,13 @@ def cmd_start(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
         )
     services = ops.services(lock)
     ops.ensure_pinned_images(lock, services)
+    ops.write_proxy_config()
+    if not ops.proxy:
+        # `up --remove-orphans` keeps containers of inactive profiles: remove a proxy configured before.
+        stale = [c.name for c in ops.containers() if c.service == proxymod.SERVICE]
+        if stale:
+            info("Proxy is no longer configured; removing " + ", ".join(stale))
+            ops.r.run(["docker", "rm", "-f", *stale], timeout=120)
 
     missing = []
     for svc in services:
@@ -200,9 +210,19 @@ def cmd_start(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
     return report_status(ops, lock, services, args.dev)
 
 
+def describe_proxy(ops: Ops) -> str:
+    p = ops.proxy
+    if not p:
+        return "not configured (cybercover_ops/local.conf); Artemis and reports only on 127.0.0.1"
+    port = "" if p.https_port == 443 else f":{p.https_port}"
+    allow = ", ".join(p.allow) if p.allow else "any address"
+    return f"https://{p.domain}{port}/api/ and /cybercover/ (tls {p.tls}; allowed: {allow})"
+
+
 def report_status(ops: Ops, lock: Lock, services=None, dev: bool = False) -> int:
     services = services if services is not None else ops.services(lock)
     failures = 0
+    info(f"Proxy: {describe_proxy(ops)}")
 
     info("Checkouts:")
     for c in ops.checkouts(lock):
@@ -273,7 +293,8 @@ def cmd_stop(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
     try:
         # Never `down -v`: the volumes hold the database and the Nuclei templates.
         ops.r.run(
-            [*ops.compose(lock), "down", "--remove-orphans"],
+            # All profiles: also removes the proxy when it was configured before and is no longer.
+            [*ops.compose(lock, all_profiles=True), "down", "--remove-orphans"],
             cwd=str(ops.dir),
             env=ops.compose_env(lock),
             capture=False,
@@ -318,8 +339,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None, runner: Optional[Runner] = None) -> int:
     args = build_parser().parse_args(argv)
-    ops = Ops(OPS_DIR.parent, runner or Runner(verbose=args.verbose))
     try:
+        ops = Ops(OPS_DIR.parent, runner or Runner(verbose=args.verbose), proxy=proxymod.load(LOCAL_CONF))
         if args.command == "pin":
             current = lockmod.load(LOCK_PATH) if LOCK_PATH.exists() else None
             return cmd_pin(ops, current, args)

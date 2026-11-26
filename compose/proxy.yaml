@@ -1,0 +1,43 @@
+# Added by ./ops to every compose command. Deliberately not named docker-compose.yml: Artemis'
+# scripts/find_docker_compose_files must never pick it up on its own.
+#
+# Paths are relative to the Artemis directory (the compose project directory).
+# `!override` needs Docker Compose 2.24.4 or newer; ./ops checks the version.
+
+services:
+  # Stock Artemis publishes the web UI and API on 0.0.0.0:5000, over plain HTTP. Keep it on the server
+  # itself: from outside only through the proxy (API) or an SSH tunnel (UI).
+  web:
+    ports: !override
+      - "127.0.0.1:5000:5000"
+
+  # Enforced here too, whatever CYBERCOVER_REPORTS_BIND says.
+  cybercover-reports:
+    ports: !override
+      - "127.0.0.1:5001:5000"
+
+  cybercover-proxy:
+    image: caddy:2.11.9
+    profiles: [cybercover-proxy]
+    command: ["caddy", "run", "--config", "/etc/caddy/generated/Caddyfile", "--adapter", "caddyfile"]
+    restart: always
+    ports:
+      - "${CYBERCOVER_PROXY_HTTP_PORT:-80}:${CYBERCOVER_PROXY_HTTP_PORT:-80}"
+      - "${CYBERCOVER_PROXY_HTTPS_PORT:-443}:${CYBERCOVER_PROXY_HTTPS_PORT:-443}"
+    labels:
+      # A changed Caddyfile changes this label, so `compose up` recreates the container.
+      cybercover.proxy-config: "${CYBERCOVER_PROXY_CONFIG_HASH:-none}"
+    volumes:
+      # A directory, not the file: a bind-mounted file would keep the old inode after a rewrite.
+      - ./cybercover_ops/.generated/proxy:/etc/caddy/generated:ro
+      # Certificates and the ACME account (and the internal CA). Never delete: Let's Encrypt has rate limits.
+      - cybercover-proxy-data:/data
+      - cybercover-proxy-config:/config
+    logging:
+      options:
+        max-size: "20m"
+        max-file: "1"
+
+volumes:
+  cybercover-proxy-data:
+  cybercover-proxy-config:

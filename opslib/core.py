@@ -1,19 +1,27 @@
 """Git, compose and image operations on the Artemis directory."""
 
 import json
+import os
 import platform
+import re
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from . import proxy as proxymod
 from .lock import ADDON_REPOS, REPO_NAMES, Lock, Repo, image_by_digest
+from .proxy import ProxyConfig
 from .sh import OpsError, Runner
 
 PROJECT = "artemis"
 PROFILE = "not-arm"
 ARTEMIS_LATEST = "certpl/artemis:latest"
 COMPOSE_TIMEOUT = 900  # seconds; `up` of ~60 services can take a while on a slow server
+OPS_REL = "cybercover_ops"  # this repository, relative to the Artemis directory
+PROXY_COMPOSE = f"{OPS_REL}/compose/proxy.yaml"
+PROXY_GENERATED = f"{OPS_REL}/.generated/proxy"  # must match the volume in compose/proxy.yaml
+MIN_COMPOSE = (2, 24, 4)  # `!override` in compose/proxy.yaml
 
 
 @dataclass
@@ -56,9 +64,11 @@ class Container:
 
 
 class Ops:
-    def __init__(self, artemis_dir: Path, runner: Runner) -> None:
+    def __init__(self, artemis_dir: Path, runner: Runner, proxy: Optional[ProxyConfig] = None) -> None:
         self.dir = artemis_dir
         self.r = runner
+        self.proxy = proxy
+        self._compose_checked = False
 
     # --- git -------------------------------------------------------------------------------------
 
@@ -121,16 +131,57 @@ class Ops:
             raise OpsError("cybercover_ops must not contain a docker-compose.yml: Artemis would include it")
         return files
 
-    def compose(self, lock: Lock) -> List[str]:
-        return ["docker", "compose", "-p", PROJECT, *self.compose_files(), "--profile", PROFILE]
+    def check_compose_version(self) -> None:
+        if self._compose_checked:
+            return
+        out = self.r.run(["docker", "compose", "version", "--short"]).stdout.strip()
+        m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", out)
+        if not m:
+            raise OpsError(f"Could not determine the Docker Compose version from {out!r}")
+        if tuple(int(x) for x in m.groups()) < MIN_COMPOSE:
+            raise OpsError(
+                f"Docker Compose {out} is too old: {'.'.join(map(str, MIN_COMPOSE))} or newer is needed "
+                f"(for `!override` in {PROXY_COMPOSE})"
+            )
+        self._compose_checked = True
+
+    def compose(self, lock: Lock, all_profiles: bool = False) -> List[str]:
+        """The compose command. all_profiles also includes the proxy when it is not configured here
+        (for `pin`, so the lock covers every machine)."""
+        self.check_compose_version()
+        cmd = ["docker", "compose", "-p", PROJECT, *self.compose_files(), "-f", PROXY_COMPOSE, "--profile", PROFILE]
+        if self.proxy or all_profiles:
+            cmd += ["--profile", proxymod.PROFILE]
+        return cmd
 
     def compose_env(self, lock: Lock) -> Dict[str, str]:
         # Overrides ARTEMIS_BUILD_IMAGE from .env for compose interpolation.
-        return {"ARTEMIS_BUILD_IMAGE": lock.artemis_image}
+        env = {"ARTEMIS_BUILD_IMAGE": lock.artemis_image}
+        if self.proxy:
+            env.update(
+                CYBERCOVER_PROXY_HTTP_PORT=str(self.proxy.http_port),
+                CYBERCOVER_PROXY_HTTPS_PORT=str(self.proxy.https_port),
+                CYBERCOVER_PROXY_CONFIG_HASH=proxymod.config_hash(proxymod.caddyfile(self.proxy)),
+            )
+        return env
 
-    def services(self, lock: Lock) -> List[Service]:
+    def write_proxy_config(self) -> Optional[Path]:
+        """Write the generated Caddyfile (atomically) when the proxy is configured."""
+        if not self.proxy:
+            return None
+        directory = self.dir / PROXY_GENERATED
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "Caddyfile"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(proxymod.caddyfile(self.proxy))
+        os.replace(tmp, path)
+        return path
+
+    def services(self, lock: Lock, all_profiles: bool = False) -> List[Service]:
         out = self.r.run(
-            [*self.compose(lock), "config", "--format", "json"], cwd=str(self.dir), env=self.compose_env(lock)
+            [*self.compose(lock, all_profiles), "config", "--format", "json"],
+            cwd=str(self.dir),
+            env=self.compose_env(lock),
         ).stdout
         services = []
         for name, svc in sorted(json.loads(out)["services"].items()):

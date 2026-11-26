@@ -25,7 +25,7 @@ so a change takes effect after `docker compose -p artemis restart <service>`.
 |---|---|
 | Artemis, Artemis-modules-extra, both add-ons | git commit in the lock file |
 | Artemis image (Python packages, Nuclei engine, tools) | `certpl/artemis:<commit>` and its registry digest |
-| Third-party images (postgres, redis, karton-system, karton-dashboard, s3mock) | registry digest |
+| Third-party images (postgres, redis, karton-system, karton-dashboard, s3mock, the Caddy proxy) | registry digest |
 | Artemis-modules-extra images | built once by `./ops build-extra` from the pinned Artemis image and tagged `cybercover-extra/<service>:a<artemis>-e<extra>`; `start` never builds |
 | Nuclei templates | **not pinned on purpose**: they are data and update daily |
 
@@ -42,10 +42,13 @@ Artemis/                      Artemis checkout (docker-compose.yaml, .env)
 ├── cybercover_incremental/
 ├── cybercover_reports/
 └── cybercover_ops/           this repository: ./ops, cybercover.lock.json
+    ├── compose/proxy.yaml    added by ./ops to every compose command (proxy, port overrides)
+    ├── local.conf            per machine, not tracked (see local.conf.example)
+    └── .generated/           written by ./ops start, not tracked
 ```
 
 This repository must never contain a `docker-compose.yml` in its root: Artemis includes every
-`*/docker-compose.yml` (a test checks this).
+`*/docker-compose.yml` (a test checks this). `ops` adds `compose/proxy.yaml` itself.
 
 ## Commands
 
@@ -57,7 +60,7 @@ with the compose plugin, on an x86_64 host.
 | `./ops install` | Clones missing checkouts, then `checkout`. |
 | `./ops checkout` | Checks out the lock's commits (detached). Refuses, changing nothing, if any checkout has local changes. |
 | `./ops build-extra` | Builds the Artemis-modules-extra images from the pinned Artemis image, verifies they are based on it, and tags them for the lock. Once per machine and lock. `--no-cache` to rebuild from scratch. |
-| `./ops start` | Pulls missing pinned images by digest, then `compose up -d --remove-orphans --no-build --pull never`, waits (`--wait`, default 180 s) and runs `status`. Refuses if the checkouts differ from the lock or the extra images are missing. |
+| `./ops start` | Writes the proxy configuration, pulls missing pinned images by digest, then `compose up -d --remove-orphans --no-build --pull never`, waits (`--wait`, default 180 s) and runs `status`. Refuses if the checkouts differ from the lock or the extra images are missing. |
 | `./ops status` | Compares the checkouts and every container's image with the lock; reports containers that are not running, have restarted, are missing, or do not belong to the compose files. Exit status 1 on any problem. |
 | `./ops stop` | `compose down --remove-orphans`, then removes any remaining container of the project (inactive profiles, one-off `run` containers). Never removes volumes. |
 | `./ops stop --emergency` | First disables restart loops (`docker update --restart=no`) and kills all containers, then as `stop`. For a server that barely responds. |
@@ -76,6 +79,7 @@ git clone https://github.com/CERT-Polska/Artemis
 cd Artemis
 git clone https://github.com/allanjelly/cybercover_ops
 cp env.example .env        # configure it: see the cybercover_incremental README, "Deployment"
+cp cybercover_ops/local.conf.example cybercover_ops/local.conf   # HTTPS proxy: see below
 cybercover_ops/ops install
 cybercover_ops/ops build-extra
 cybercover_ops/ops start
@@ -94,6 +98,73 @@ Review `.env` against the pinned commit's `env.example`; e.g. since SQLAlchemy 2
 3. Remove the generated `docker-compose.dev.yaml` and `*/docker-compose.dev.yml` of development mode.
 4. `./ops build-extra`, `./ops start`.
 5. Optional: `docker image prune` removes the old, untagged local builds.
+
+## HTTPS proxy and ports
+
+Stock Artemis publishes its UI and API on `0.0.0.0:5000` over plain HTTP. With this repository:
+
+- `web` (5000) and `cybercover-reports` (5001) are published on `127.0.0.1` only, on every machine;
+- a Caddy proxy, when configured in `local.conf`, serves `https://<domain>/api/*` (Artemis API) and
+  `https://<domain>/cybercover/*` (reports). Every other path, including the Artemis UI, gets 404.
+  Port 80 redirects to HTTPS and answers the Let's Encrypt challenge;
+- `allow` in `local.conf` optionally limits the proxy to some IP addresses or CIDR ranges (403 for
+  others). Empty: any address. Both APIs require `API_TOKEN` either way.
+
+`./ops start` generates `.generated/proxy/Caddyfile` from `local.conf`; a changed configuration
+recreates the proxy container. Certificates, the ACME account and the internal CA are kept in the
+volume `artemis_cybercover-proxy-data`. Do not delete it: Let's Encrypt limits how many certificates
+it issues for a domain per week. Without `local.conf` (or with an empty `domain`) no proxy runs.
+
+Docker Compose 2.24.4 or newer is required (`!override` in `compose/proxy.yaml`); `ops` checks it.
+
+### Artemis UI from a laptop
+
+The UI is reachable only on the server itself. Use an SSH tunnel; nothing graphical is needed on the
+server:
+
+```sh
+ssh -N -L 5000:127.0.0.1:5000 -L 5001:127.0.0.1:5001 <user>@<server>
+```
+
+then open `http://localhost:5000` in the laptop's browser.
+
+### A new server
+
+1. An A record for the server's name; inbound 80 and 443 open.
+2. `local.conf`: `domain = <name>`, `tls = acme-staging`; `./ops start`. Check that a (staging,
+   untrusted) certificate is issued:
+   `curl -sk -o /dev/null -w '%{http_code}\n' https://<name>/` gives 404, and
+   `docker logs artemis-cybercover-proxy-1 2>&1 | grep -i 'certificate obtained'`.
+3. `tls = acme`; `./ops start`. Then from another host:
+   - `curl -s -o /dev/null -w '%{http_code}\n' -H "X-API-Token: ..." https://<name>/api/analyses` gives 200
+     (a trusted certificate, no `-k`);
+   - `https://<name>/` gives 404;
+   - `curl -m 5 http://<name>:5000/` and `:5001` fail to connect.
+4. Optionally `allow = ...`; `./ops start`; check 403 from an address not on the list.
+
+### A developer machine
+
+Let's Encrypt cannot reach a laptop, so use Caddy's internal CA. In `local.conf`:
+
+```ini
+domain = artemis.localhost
+tls = internal
+http_port = 8080
+https_port = 8443
+```
+
+`*.localhost` resolves to the local machine without any DNS entry. After `./ops start`:
+
+```sh
+docker exec artemis-cybercover-proxy-1 cat /data/caddy/pki/authorities/local/root.crt > caddy-root.crt
+H=https://artemis.localhost:8443
+curl -s --cacert caddy-root.crt -o /dev/null -w '%{http_code}\n' -H "X-API-Token: $TOKEN" $H/api/analyses   # 200
+curl -s --cacert caddy-root.crt -o /dev/null -w '%{http_code}\n' $H/                                         # 404
+curl -s -o /dev/null -w '%{redirect_url}\n' http://artemis.localhost:8080/api/analyses                     # https://...:8443/...
+```
+
+With Docker Desktop, the proxy sees local requests as coming from the Docker network's gateway
+(e.g. `172.19.0.1`), not from `127.0.0.1`: keep that in mind when testing `allow` locally.
 
 ## Changing versions (manual, until `update` exists)
 
@@ -121,10 +192,13 @@ so `build-extra` is not needed again for them.
 ## If something goes wrong
 
 - `start` or `status` reports a restarting container: `docker logs --tail=40 <container>`.
+- The proxy does not get a certificate: `docker logs artemis-cybercover-proxy-1`; check the A record
+  (`getent hosts <name>`) and that port 80 is reachable from the internet. Go back to
+  `tls = acme-staging` while debugging, to stay within Let's Encrypt's limits.
 - `docker` commands hang even with `stop --emergency`: `sudo systemctl restart docker`, then
   `./ops stop` again; last resort: reboot.
 - Never run `docker compose down -v` or `docker system prune --volumes`: the volumes hold the
-  database and the Nuclei templates.
+  database, the Nuclei templates and the proxy's certificates.
 
 ## Tests
 

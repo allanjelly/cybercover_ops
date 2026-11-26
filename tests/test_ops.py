@@ -12,8 +12,8 @@ from typing import Callable, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from opslib import cli, lock as lockmod  # noqa: E402
-from opslib.core import Checkout, Container, Ops, Service  # noqa: E402
+from opslib import cli, lock as lockmod, proxy as proxymod  # noqa: E402
+from opslib.core import PROXY_COMPOSE, Checkout, Container, Ops, Service  # noqa: E402
 from opslib.lock import REPO_NAMES, Lock, Repo, image_by_digest  # noqa: E402
 from opslib.sh import OpsError, Result  # noqa: E402
 
@@ -35,7 +35,8 @@ class FakeRunner:
 
     def __init__(self, responses: Optional[Dict[tuple, object]] = None) -> None:
         self.calls: List[List[str]] = []
-        self.responses = responses or {}
+        # A recent compose by default; a test may override it.
+        self.responses = {("docker", "compose", "version", "--short"): Result(0, "2.40.3\n", ""), **(responses or {})}
 
     def run(self, cmd, cwd=None, env=None, check=True, capture=True, timeout=None) -> Result:
         cmd = list(cmd)
@@ -327,6 +328,139 @@ class StopTest(unittest.TestCase):
         self.assertIn(["docker", "rm", "-f", "c1"], ops.r.calls)
 
 
+def proxy_conf(text: str) -> Optional[proxymod.ProxyConfig]:
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "local.conf"
+        path.write_text(text)
+        return proxymod.load(path)
+
+
+class ProxyConfigTest(unittest.TestCase):
+    def test_not_configured(self):
+        self.assertIsNone(proxymod.load(Path("/nonexistent/local.conf")))
+        self.assertIsNone(proxy_conf("[other]\nx = 1\n"))
+        self.assertIsNone(proxy_conf("[proxy]\ndomain =\nallow = 1.2.3.4\n"))
+
+    def test_defaults(self):
+        cfg = proxy_conf("[proxy]\ndomain = Artemis-Test.example.com\n")
+        self.assertEqual(
+            (cfg.domain, cfg.tls, cfg.email, cfg.allow, cfg.http_port, cfg.https_port),
+            ("artemis-test.example.com", "acme", "", [], 80, 443),
+        )
+
+    def test_allow_is_normalised(self):
+        cfg = proxy_conf("[proxy]\ndomain = a.example.com\nallow = 1.2.3.4, 10.0.0.5/24  2001:db8::/32 # portal\n")
+        self.assertEqual(cfg.allow, ["1.2.3.4/32", "10.0.0.0/24", "2001:db8::/32"])
+
+    def test_rejects_invalid_values(self):
+        for body in [
+            "domain = a.example.com {\n",  # would inject into the Caddyfile
+            "domain = localhost\n",  # not fully qualified
+            "domain = a.example.com\ntls = letsencrypt\n",
+            "domain = a.example.com\nallow = 1.2.3.4, portal\n",
+            "domain = a.example.com\nemail = not an email\n",
+            "domain = a.example.com\nhttp_port = 443\n",
+            "domain = a.example.com\nhttps_port = 70000\n",
+        ]:
+            with self.subTest(body=body), self.assertRaises(OpsError):
+                proxy_conf("[proxy]\n" + body)
+
+    def test_example_file_is_valid_and_disabled(self):
+        example = Path(__file__).resolve().parent.parent / "local.conf.example"
+        self.assertIsNone(proxymod.load(example))
+        text = example.read_text().replace("domain =", "domain = artemis.localhost", 1)
+        self.assertEqual(proxy_conf(text).domain, "artemis.localhost")
+
+
+class CaddyfileTest(unittest.TestCase):
+    def routes(self, text: str) -> List[str]:
+        body = text.split("\troute {\n", 1)[1]
+        return [line.strip() for line in body.splitlines() if line.startswith("\t\t") and not line.strip().startswith("#")]
+
+    def test_without_allowlist(self):
+        text = proxymod.caddyfile(proxymod.ProxyConfig("a.example.com"))
+        self.assertNotIn("remote_ip", text)
+        self.assertEqual(
+            self.routes(text)[-3:],
+            ["reverse_proxy /api/* web:5000", "reverse_proxy /cybercover/* cybercover-reports:5000", "respond 404"],
+        )
+        self.assertNotIn("tls internal", text)
+        self.assertNotIn("acme_ca", text)
+        self.assertIn("a.example.com {", text)
+
+    def test_allowlist_comes_before_every_route(self):
+        text = proxymod.caddyfile(proxymod.ProxyConfig("a.example.com", allow=["1.2.3.4/32", "10.0.0.0/24"]))
+        routes = self.routes(text)
+        self.assertEqual(routes[:2], ["@blocked not remote_ip 1.2.3.4/32 10.0.0.0/24", "respond @blocked 403"])
+        self.assertEqual(routes[-1], "respond 404")
+
+    def test_tls_modes(self):
+        staging = proxymod.caddyfile(proxymod.ProxyConfig("a.example.com", tls="acme-staging", email="x@example.com"))
+        self.assertIn(f"acme_ca {proxymod.STAGING_CA}", staging)
+        self.assertIn("email x@example.com", staging)
+        internal = proxymod.caddyfile(proxymod.ProxyConfig("a.localhost", tls="internal", https_port=8443))
+        self.assertIn("\ttls internal", internal)
+        self.assertIn("https_port 8443", internal)
+        self.assertIn("redir https://{host}:8443{uri} 308", internal)
+        self.assertNotIn("redir", staging)  # on 443 Caddy's own redirect is correct
+
+
+class ProxyComposeTest(unittest.TestCase):
+    def ops(self, proxy=None, version="2.40.3"):
+        runner = FakeRunner({("docker", "compose", "version", "--short"): ok(version + "\n")})
+        ops = Ops(Path("/artemis"), runner, proxy=proxy)
+        ops.compose_files = lambda: ["-f", "docker-compose.yaml"]
+        return ops
+
+    def test_override_file_always_proxy_profile_only_when_configured(self):
+        lock = make_lock()
+        plain = self.ops().compose(lock)
+        self.assertEqual(plain[plain.index(PROXY_COMPOSE) - 1], "-f")
+        self.assertNotIn(proxymod.PROFILE, plain)
+        self.assertIn(proxymod.PROFILE, self.ops().compose(lock, all_profiles=True))
+        self.assertIn(proxymod.PROFILE, self.ops(proxymod.ProxyConfig("a.example.com")).compose(lock))
+
+    def test_old_compose_is_refused(self):
+        with self.assertRaises(OpsError):
+            self.ops(version="2.24.3").compose(make_lock())
+        self.ops(version="v2.24.4-desktop.1").compose(make_lock())
+
+    def test_env_carries_ports_and_config_hash(self):
+        lock = make_lock()
+        env = self.ops(proxymod.ProxyConfig("a.example.com", https_port=8443)).compose_env(lock)
+        self.assertEqual(env["CYBERCOVER_PROXY_HTTPS_PORT"], "8443")
+        other = self.ops(proxymod.ProxyConfig("a.example.com", https_port=8443, allow=["1.2.3.4/32"])).compose_env(lock)
+        self.assertNotEqual(env["CYBERCOVER_PROXY_CONFIG_HASH"], other["CYBERCOVER_PROXY_CONFIG_HASH"])
+
+    def test_write_proxy_config(self):
+        cfg = proxymod.ProxyConfig("a.example.com")
+        with tempfile.TemporaryDirectory() as d:
+            ops = Ops(Path(d), FakeRunner(), proxy=cfg)
+            path = ops.write_proxy_config()
+            self.assertEqual(path.read_text(), proxymod.caddyfile(cfg))
+            self.assertEqual(list(path.parent.iterdir()), [path])
+        self.assertIsNone(Ops(Path("/nonexistent"), FakeRunner()).write_proxy_config())
+
+    def test_start_removes_a_proxy_that_is_no_longer_configured(self):
+        lock = make_lock()
+        old = Container("artemis-cybercover-proxy-1", proxymod.SERVICE, "id-c", "running", 0, False)
+        ops = FakeOps(containers=[old])
+        quiet(cli.cmd_start, ops, lock, ns())
+        self.assertIn(["docker", "rm", "-f", "artemis-cybercover-proxy-1"], ops.r.calls)
+
+        ops = FakeOps(containers=[old])
+        ops.proxy = proxymod.ProxyConfig("a.example.com")
+        ops.write_proxy_config = lambda: None
+        quiet(cli.cmd_start, ops, lock, ns())
+        self.assertNotIn(["docker", "rm", "-f", "artemis-cybercover-proxy-1"], ops.r.calls)
+
+    def test_stop_includes_the_proxy_profile(self):
+        ops = FakeOps()
+        quiet(cli.cmd_stop, ops, make_lock(), ns())
+        down = next(c for c in ops.r.calls if "down" in c)
+        self.assertIn(proxymod.PROFILE, down)
+
+
 class RepositoryTest(unittest.TestCase):
     def test_no_compose_file_in_this_repository_root(self):
         # Artemis includes every */docker-compose.yml; one here would be started with Artemis.
@@ -334,6 +468,14 @@ class RepositoryTest(unittest.TestCase):
 
     def test_committed_lock_is_valid(self):
         lockmod.load(Path(__file__).resolve().parent.parent / "cybercover.lock.json")
+
+    def test_committed_lock_pins_the_proxy_image(self):
+        root = Path(__file__).resolve().parent.parent
+        images = [line.split("image:", 1)[1].strip() for line in (root / PROXY_COMPOSE.split("/", 1)[1]).read_text().splitlines() if line.strip().startswith("image:")]
+        self.assertTrue(images)
+        lock = lockmod.load(root / "cybercover.lock.json")
+        for image in images:
+            self.assertIn(image, lock.images, "run ./ops pin after changing compose/proxy.yaml")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,25 @@
+# Copy to local.conf (not tracked: this repository is public) and adjust per machine.
+# Without local.conf, or with an empty domain, the proxy does not run; Artemis (5000) and the reports
+# service (5001) are then reachable only on 127.0.0.1 of this machine.
+# After a change: ./ops start
+
+[proxy]
+# Public name of this server; it needs an A record pointing at the server.
+# On a developer machine use a name under .localhost, e.g. artemis.localhost.
+domain =
+
+# acme          Let's Encrypt (default)
+# acme-staging  Let's Encrypt staging CA: first run on a new server, no rate limits, untrusted certificate
+# internal      Caddy's own CA, for a developer machine, which Let's Encrypt cannot reach
+tls = acme
+
+# Optional: e-mail for Let's Encrypt account notices.
+email =
+
+# Optional: IP addresses or CIDR ranges allowed to connect, separated by commas or spaces.
+# Empty: any address (both APIs still require API_TOKEN). Others get 403.
+allow =
+
+# 80 and 443 on a server (Let's Encrypt validates on port 80). Change only on a developer machine.
+http_port = 80
+https_port = 443
