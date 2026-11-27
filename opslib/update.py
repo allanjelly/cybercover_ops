@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from .core import Ops
-from .lock import REPO_NAMES, Lock
+from .lock import ADDON_REPOS, REPO_NAMES, Lock
+from .out import info
 from .sh import OpsError
 
 BRANCH = "origin/main"
@@ -173,6 +174,58 @@ def summary(ops: Ops, current: Lock, new: Lock) -> List[str]:
         lines += [f"  {line}" for line in diff.splitlines()]
     else:
         lines.append("Artemis env.example: unchanged")
+    return lines
+
+
+# --- tests of the candidate (R4.1) and their failure report (R3.4) -----------------------------------
+
+# Artemis files whose internals the add-ons use (R4.2); shown when the candidate fails.
+WATCHED_ARTEMIS_PATHS = [
+    "artemis/modules/nuclei.py",
+    "artemis/modules/port_scanner.py",
+    "artemis/module_base.py",
+    "artemis/db.py",
+    "artemis/config.py",
+    "artemis/api.py",
+    "artemis/karton_utils.py",
+    "artemis/blocklist.py",
+    "artemis/resource_lock.py",
+    "artemis/redis_cache.py",
+    "artemis/task_utils.py",
+    "artemis/reporting/",
+]
+
+
+def run_addon_tests(ops: Ops, cand: Candidate, image: str) -> List[str]:
+    """Both add-ons' suites (tests/run_in_docker.sh, throwaway containers) on the candidate's code and image."""
+    failures = []
+    for name in ADDON_REPOS:
+        script = cand.path(name) / "tests" / "run_in_docker.sh"
+        if not script.exists():
+            failures.append(f"{name}: no tests/run_in_docker.sh in the candidate")
+            continue
+        info(f"Testing {name} on {image} ...")
+        res = ops.r.run(
+            [str(script)], cwd=str(cand.path(name)), env={"ARTEMIS_BUILD_IMAGE": image}, capture=False, check=False, timeout=1800
+        )
+        if res.returncode:
+            failures.append(f"{name}: tests failed (exit status {res.returncode}; output above)")
+        else:
+            info(f"{name}: tests passed")
+    return failures
+
+
+def failure_report(ops: Ops, current: Lock, new: Lock) -> List[str]:
+    lines = ["Candidate:"]
+    lines += [f"  {n}: {new.repos[n].commit}" for n in REPO_NAMES]
+    old, cand = current.repos["Artemis"].commit, new.repos["Artemis"].commit
+    if old != cand:
+        git = ["git", "-C", str(ops.dir)]
+        log = ops.r.run([*git, "log", "--oneline", "--no-decorate", f"{old}..{cand}", "--", *WATCHED_ARTEMIS_PATHS], check=False).stdout
+        stat = ops.r.run([*git, "diff", "--stat", old, cand, "--", *WATCHED_ARTEMIS_PATHS], check=False).stdout
+        lines.append("Artemis commits touching the internals the add-ons use:")
+        lines += [f"  {line}" for line in log.splitlines()] or ["  (none)"]
+        lines += [f"  {line}" for line in stat.splitlines()]
     return lines
 
 

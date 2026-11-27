@@ -9,6 +9,7 @@ from typing import List, Optional
 
 from . import lock as lockmod
 from . import proxy as proxymod
+from . import checks
 from . import update as upd
 from .out import info, log_to, warn
 from . import out
@@ -24,6 +25,11 @@ CANDIDATE_DIR = OPS_DIR / ".candidate"  # worktrees of an update candidate, remo
 LOG_DIR = OPS_DIR / "logs"  # one file per update, rollback and apply
 DEFAULT_WAIT = 180
 PROGRESS_EVERY = 30  # seconds between messages while start waits
+# Restarts within this time after a container was created count as start-up restarts (e.g. a module
+# cloning data from GitHub that times out while 60 containers start); after STABLE_AFTER without one
+# they are only a warning. Docker never resets RestartCount, so without this they would stay a problem.
+STARTUP_WINDOW = datetime.timedelta(minutes=10)
+STABLE_AFTER = datetime.timedelta(minutes=5)
 
 
 def utcnow() -> datetime.datetime:
@@ -244,6 +250,20 @@ def wait(seconds: int) -> None:
         info("  skipped")
 
 
+def classify_restarts(c, now: datetime.datetime) -> str:
+    """"startup-stable": all restarts were during start-up and it has been running for STABLE_AFTER since;
+    "startup-recent": start-up restarts, but the last start is too recent to tell; "restarting": otherwise."""
+    if c.created is None or c.started is None or c.status != "running":
+        return "restarting"
+    if c.started - c.created > STARTUP_WINDOW:
+        return "restarting"
+    return "startup-stable" if now - c.started >= STABLE_AFTER else "startup-recent"
+
+
+def api_check(ops: Ops) -> List[str]:
+    return checks.api_problems(ops.env_value("API_TOKEN"))
+
+
 def describe_proxy(ops: Ops) -> str:
     p = ops.proxy
     if not p:
@@ -270,6 +290,7 @@ def report_status(ops: Ops, lock: Lock, services=None, dev: bool = False) -> int
     containers = [c for c in ops.containers() if not c.oneoff]
     by_service = {c.service: c for c in containers}
     now = utcnow()
+    warnings = 0
     info("Containers:")
     for svc in services:
         c = by_service.get(svc.name)
@@ -283,7 +304,21 @@ def report_status(ops: Ops, lock: Lock, services=None, dev: bool = False) -> int
         if c.status != "running":
             notes.append(f"status {c.status}")
         if c.restart_count > ops.allowed_restarts(c, now):
-            notes.append(f"restarted {c.restart_count}x (docker logs --tail=40 {c.name})")
+            kind = classify_restarts(c, now)
+            if kind == "startup-stable" and not notes:
+                warnings += 1
+                info(
+                    f"  {svc.name}: restarted {c.restart_count}x during start-up, running without restarts since "
+                    f"{c.started.astimezone().strftime('%Y-%m-%d %H:%M')} (docker logs --tail=40 {c.name})   <-- warning"
+                )
+                continue
+            if kind == "startup-recent":
+                notes.append(
+                    f"restarted {c.restart_count}x during start-up, last start {int((now - c.started).total_seconds())}s ago; "
+                    f"run ./ops status again in a few minutes (docker logs --tail=40 {c.name})"
+                )
+            else:
+                notes.append(f"restarted {c.restart_count}x (docker logs --tail=40 {c.name})")
         if notes:
             failures += 1
             info(f"  {svc.name}: " + "; ".join(notes) + "   <-- problem")
@@ -305,12 +340,23 @@ def report_status(ops: Ops, lock: Lock, services=None, dev: bool = False) -> int
             )
         else:
             info("Network: containers reach the internet (github.com:443)")
+    reports = by_service.get("cybercover-reports")
+    if probe is not None and probe.status == "running" and reports is not None and reports.status == "running":
+        api = api_check(ops)
+        for problem in api:
+            failures += 1
+            info(f"API: {problem}   <-- problem")
+        if not api:
+            info("API: Artemis and reports answer; the Cybercover modules are registered")
     ok = len(services) - sum(1 for s in services if s.name not in by_service)
     if failures:
         info(f"{failures} problem(s). Running containers: {sum(1 for c in containers if c.status == 'running')}.")
         info("If this followed an update, `./ops stop` and a rollback to the previous lock are the safe way back.")
         return 1
-    info(f"OK: {ok} services at the lock, none restarting.")
+    if warnings:
+        info(f"OK: {ok} services at the lock; {warnings} restarted during start-up and have been stable since.")
+    else:
+        info(f"OK: {ok} services at the lock, none restarting.")
     return 0
 
 
@@ -445,19 +491,30 @@ def run_update(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
         return 0
 
     draft = Lock({n: Repo(n, current.repos[n].url, commits[n]) for n in REPO_NAMES}, current.artemis_image_digest, {})
-    pin_artemis_image(ops, draft)
     cand = upd.create_candidate(ops, CANDIDATE_DIR, draft)
     applied = False
     try:
         cops = upd.candidate_ops(ops, cand)
-        draft.images = pin_images(cops, draft, current, args.refresh)
         services = cops.services(draft)
+        problems = checks.candidate_config_problems(ops, cand.artemis, services)
+        if problems:
+            return candidate_failed(ops, current, draft, "Configuration checks failed:", problems)
+        info("Configuration checks: passed")
+
+        pin_artemis_image(ops, draft)
+        draft.images = pin_images(cops, draft, current, args.refresh)
         build_missing_extra_images(cops, draft, services, args.no_cache)
         for svc in services:
             if svc.kind == "build":  # the temporary compose names; the images keep their lock tags
                 ops.r.run(["docker", "rmi", cops.compose_image_name(svc.name)], check=False)
 
-        info("Tests (R4): not implemented yet. The candidate was NOT tested.")
+        if args.skip_tests:
+            warn("--skip-tests: the candidate was NOT tested")
+        else:
+            failures = upd.run_addon_tests(ops, cand, draft.artemis_image)
+            if failures:
+                return candidate_failed(ops, current, draft, "Tests failed:", failures)
+            info("Tests: both add-ons passed on the candidate")
         info("")
         for line in upd.summary(ops, current, draft):
             info(line)
@@ -485,6 +542,18 @@ def run_update(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
         "Production then runs `git pull` there and `./ops apply`."
     )
     return rc
+
+
+def candidate_failed(ops: Ops, current: Lock, draft: Lock, title: str, problems: List[str]) -> int:
+    """R3.4: change nothing, say why and what changed upstream, exit non-zero."""
+    info("")
+    info(title)
+    for problem in problems:
+        info(f"  {problem}")
+    for line in upd.failure_report(ops, current, draft):
+        info(line)
+    info("Nothing was changed; Artemis keeps running at the current lock.")
+    return 1
 
 
 def cmd_rollback(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
@@ -559,6 +628,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--reports", help="cybercover_reports commit instead of the newest on main")
     s.add_argument("--refresh", action="store_true", help="also pull the third-party images again")
     s.add_argument("--no-cache", action="store_true", help="build the extra images without the Docker build cache")
+    s.add_argument("--skip-tests", action="store_true", help="do not run the add-ons' tests on the candidate (exceptional)")
     s.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     s.add_argument("--wait", type=int, default=DEFAULT_WAIT, help=f"seconds before the restart check (default {DEFAULT_WAIT})")
     s = sub.add_parser("rollback", help="go back to the lock replaced by the last update (or rollback)")

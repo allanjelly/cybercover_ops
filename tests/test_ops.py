@@ -461,7 +461,10 @@ class UpdateCommandTest(unittest.TestCase):
             mock.patch.object(cli.upd, "fetch"),
             mock.patch.object(cli.upd, "choose_artemis_commit", return_value=("b" * 40, [])),
             mock.patch.object(cli.upd, "resolve", side_effect=lambda ops, path, rev: {"Artemis-modules-extra": E}.get(path.name, "c" * 40)),
-            mock.patch.object(cli.upd, "create_candidate", return_value=None),
+            mock.patch.object(cli.upd, "create_candidate", return_value=cli.upd.Candidate(d / "candidate")),
+            mock.patch.object(cli.checks, "candidate_config_problems", return_value=[]),
+            mock.patch.object(cli.upd, "run_addon_tests", return_value=[]),
+            mock.patch.object(cli.upd, "failure_report", return_value=["failure report"]),
             mock.patch.object(cli.upd, "remove_candidate"),
             mock.patch.object(cli.upd, "candidate_ops", side_effect=lambda ops, cand: ops),
             mock.patch.object(cli.upd, "summary", return_value=["summary line"]),
@@ -476,7 +479,7 @@ class UpdateCommandTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
 
     def args(self, **kw):
-        defaults = dict(artemis=None, extra=None, incremental=None, reports=None, refresh=False, no_cache=False, yes=True, wait=0)
+        defaults = dict(artemis=None, extra=None, incremental=None, reports=None, refresh=False, no_cache=False, yes=True, wait=0, skip_tests=False)
         defaults.update(kw)
         return argparse.Namespace(**defaults)
 
@@ -490,7 +493,9 @@ class UpdateCommandTest(unittest.TestCase):
         self.assertEqual(new.repos["Artemis"].commit, "b" * 40)
         self.assertEqual(new.repos["cybercover_reports"].commit, "c" * 40)
         self.assertEqual(lockmod.load(cli.PREVIOUS_LOCK_PATH).repos["Artemis"].commit, A)
-        self.assertIn("NOT tested", out)
+        self.assertIn("Configuration checks: passed", out)
+        self.assertIn("both add-ons passed", out)
+        cli.upd.run_addon_tests.assert_called_once()
         self.assertEqual(self.start.call_count, 1)
         self.assertIn(["check_out", "Artemis"], ops.r.calls)
         self.assertTrue(any(f.read_text().count("summary line") for f in cli.LOG_DIR.iterdir()))
@@ -507,6 +512,41 @@ class UpdateCommandTest(unittest.TestCase):
         self.assertFalse(any(c[0] == "check_out" for c in ops.r.calls))
         self.start.assert_not_called()
         cli.upd.remove_candidate.assert_called_once()
+
+    def assert_nothing_changed(self, ops):
+        self.assertEqual(lockmod.load(cli.LOCK_PATH).repos["Artemis"].commit, A)
+        self.assertFalse(cli.PREVIOUS_LOCK_PATH.exists())
+        self.assertFalse(any(c[0] == "check_out" for c in ops.r.calls))
+        self.start.assert_not_called()
+        cli.upd.remove_candidate.assert_called_once()
+
+    def test_failed_tests_change_nothing(self):
+        from unittest import mock
+
+        ops = FakeOps()
+        with mock.patch.object(cli.upd, "run_addon_tests", return_value=["cybercover_incremental: tests failed"]):
+            rc, out = quiet(cli.cmd_update, ops, self.current, self.args())
+        self.assertEqual(rc, 1)
+        self.assertIn("Tests failed:", out)
+        self.assertIn("failure report", out)
+        self.assert_nothing_changed(ops)
+
+    def test_failed_config_check_stops_before_building(self):
+        from unittest import mock
+
+        ops = FakeOps()
+        with mock.patch.object(cli.checks, "candidate_config_problems", return_value=["api_scanner restored"]):
+            rc, out = quiet(cli.cmd_update, ops, self.current, self.args())
+        self.assertEqual(rc, 1)
+        self.assertIn("api_scanner restored", out)
+        cli.build_missing_extra_images.assert_not_called()
+        cli.upd.run_addon_tests.assert_not_called()
+        self.assert_nothing_changed(ops)
+
+    def test_skip_tests(self):
+        rc, _ = quiet(cli.cmd_update, FakeOps(), self.current, self.args(skip_tests=True))
+        self.assertEqual(rc, 0)
+        cli.upd.run_addon_tests.assert_not_called()
 
     def test_already_newest(self):
         from unittest import mock
@@ -538,6 +578,102 @@ class UpdateCommandTest(unittest.TestCase):
     def test_rollback_without_previous_lock(self):
         result, _ = quiet(cli.cmd_rollback, FakeOps(), self.current, argparse.Namespace(yes=True, wait=0))
         self.assertIsInstance(result, OpsError)
+
+
+class ConfigChecksTest(unittest.TestCase):
+    CONFIG = 'x = get_config(\n            "MODULES_DISABLED_BY_DEFAULT",\n            default="example,humble",\n        )'
+
+    def candidate(self, d, config=None, api_scanner=False, extra_addons=("sqlmap",), our_addons=("sqlmap",)):
+        root = Path(d)
+        (root / "artemis/modules").mkdir(parents=True)
+        (root / "artemis/config.py").write_text(config or self.CONFIG)
+        if api_scanner:
+            (root / "artemis/modules/api_scanner.py").write_text("")
+        mount = "      - ./Artemis-modules-extra/autoreporter_addons/{0}/:/opt/artemis/reporting/modules/{0}/:ro\n"
+        for name, addons in (("Artemis-modules-extra", extra_addons), ("cybercover_reports", our_addons)):
+            (root / name).mkdir()
+            (root / name / "docker-compose.yml").write_text("".join(mount.format(a) for a in addons))
+        return root
+
+    def test_disabled_modules(self):
+        from opslib import checks
+
+        with tempfile.TemporaryDirectory() as d:
+            root = self.candidate(d)
+            ok_env = "example,humble,cybercover_nuclei,cybercover_port_scanner"
+            self.assertEqual(checks.check_disabled_modules(root, ok_env), [])
+            problems = checks.check_disabled_modules(root, "example,cybercover_nuclei,cybercover_port_scanner")
+            self.assertIn("humble", problems[0])
+            self.assertIn("cybercover_port_scanner", checks.check_disabled_modules(root, "example,humble,cybercover_nuclei")[0])
+            self.assertTrue(checks.check_disabled_modules(root, None))
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIn("not found", checks.check_disabled_modules(self.candidate(d, config="nothing"), "x")[0])
+
+    def test_api_scanner_and_reporter_mounts(self):
+        from opslib import checks
+
+        with tempfile.TemporaryDirectory() as d:
+            root = self.candidate(d, api_scanner=True, extra_addons=("sqlmap", "new_one"), our_addons=("sqlmap", "gone"))
+            self.assertTrue(checks.check_api_scanner(root))
+            problems = checks.check_reporter_mounts(root)
+            self.assertIn("new_one", problems[0])
+            self.assertIn("gone", problems[1])
+        with tempfile.TemporaryDirectory() as d:
+            root = self.candidate(d)
+            self.assertEqual(checks.check_api_scanner(root) + checks.check_reporter_mounts(root), [])
+
+    def test_archiver_age_and_wpscan(self):
+        from opslib import checks
+
+        self.assertEqual(checks.check_archiver_age("3456000", None), [])
+        self.assertTrue(checks.check_archiver_age("1296000", None))
+        self.assertTrue(checks.check_archiver_age(None, None))
+        self.assertEqual(checks.check_archiver_age("1296000", "10"), [])
+        self.assertTrue(checks.check_no_wpscan([Service("karton-wpscan", "build", None)]))
+        self.assertEqual(checks.check_no_wpscan([Service("web", "artemis", None)]), [])
+
+    def test_real_candidate_files_pass(self):
+        """The checks against this machine's checkouts (skipped where they are absent)."""
+        from opslib import checks
+
+        artemis = Path(__file__).resolve().parent.parent.parent
+        if not (artemis / "artemis/config.py").exists() or not (artemis / "cybercover_reports").exists():
+            self.skipTest("no Artemis checkout around this repository")
+        self.assertIsNotNone(checks.upstream_disabled_modules((artemis / "artemis/config.py").read_text()))
+        self.assertEqual(checks.check_reporter_mounts(artemis), [])
+
+
+class ApiChecksTest(unittest.TestCase):
+    MODULES = [{"identity": "cybercover_nuclei"}, {"identity": "cybercover_port_scanner"}, {"identity": "nuclei"}]
+
+    def fake(self, responses):
+        def get(url, token, timeout=30):
+            for prefix, answer in responses.items():
+                if prefix in url:
+                    return answer
+            return 0, None
+        return get
+
+    def test_all_good(self):
+        from opslib import checks
+
+        get = self.fake({"/analyses": (200, [{"target": "a.example"}]), "/get-modules": (200, self.MODULES), "/posture": (200, {})})
+        self.assertEqual(checks.api_problems("t", get), [])
+
+    def test_no_analyses_yet_is_fine(self):
+        from opslib import checks
+
+        get = self.fake({"/analyses": (200, []), "/get-modules": (200, self.MODULES), "/posture": (404, {"detail": "No analyses"})})
+        self.assertEqual(checks.api_problems("t", get), [])
+
+    def test_problems(self):
+        from opslib import checks
+
+        get = self.fake({"/analyses": (500, None), "/get-modules": (200, self.MODULES[:1]), "/posture": (0, None)})
+        problems = checks.api_problems("t", get)
+        self.assertEqual(len(problems), 3)
+        self.assertIn("cybercover_port_scanner", problems[1])
+        self.assertTrue(checks.api_problems(None, get))
 
 
 class HostCheckTest(unittest.TestCase):
@@ -591,6 +727,45 @@ class ExpectedRestartsTest(unittest.TestCase):
             rc, out = quiet(cli.report_status, looping, lock, services)
             self.assertEqual(rc, 1)
             self.assertIn("restarted 40x", out)
+
+
+class StartupRestartsTest(unittest.TestCase):
+    NOW = ExpectedRestartsTest.NOW
+
+    def status(self, restarts, created_min_ago, started_min_ago, state="running"):
+        import datetime
+        from unittest import mock
+
+        lock = make_lock()
+        services = [Service("karton-drupal_scanner", "artemis", lock.artemis_image)]
+        c = Container(
+            "artemis-karton-drupal_scanner-1", "karton-drupal_scanner", "id", state, restarts, False,
+            self.NOW - datetime.timedelta(minutes=created_min_ago), self.NOW - datetime.timedelta(minutes=started_min_ago),
+        )
+        ops = FakeOps(services=services, images={lock.artemis_image_by_digest: "id"}, containers=[c])
+        with mock.patch.object(cli, "utcnow", return_value=self.NOW):
+            return quiet(cli.report_status, ops, lock, services)
+
+    def test_startup_restart_then_stable_is_a_warning(self):
+        rc, out = self.status(1, created_min_ago=90, started_min_ago=86)
+        self.assertEqual(rc, 0)
+        self.assertIn("during start-up, running without restarts since", out)
+        self.assertIn("<-- warning", out)
+        self.assertIn("1 restarted during start-up", out)
+
+    def test_startup_restart_just_now_is_a_problem_with_a_hint(self):
+        rc, out = self.status(2, created_min_ago=4, started_min_ago=1)
+        self.assertEqual(rc, 1)
+        self.assertIn("run ./ops status again in a few minutes", out)
+
+    def test_restart_after_start_up_is_a_problem(self):
+        rc, out = self.status(1, created_min_ago=300, started_min_ago=60)
+        self.assertEqual(rc, 1)
+        self.assertIn("restarted 1x (docker logs", out)
+
+    def test_restarting_container_is_a_problem(self):
+        rc, out = self.status(17, created_min_ago=8, started_min_ago=0, state="restarting")
+        self.assertEqual(rc, 1)
 
 
 class StopTest(unittest.TestCase):

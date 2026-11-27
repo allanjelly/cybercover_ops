@@ -11,11 +11,11 @@
     },
     "cybercover_incremental": {
       "url": "https://github.com/allanjelly/cybercover_incremental.git",
-      "commit": "e7e884b27d6139f3d4674c7cce5d1e9848a7c06c"
+      "commit": "6cefb8b7363f2f688dfa61c7f7f55f306366ecda"
     },
     "cybercover_reports": {
       "url": "https://github.com/allanjelly/cybercover_reports",
-      "commit": "19a365339b96daa38817c946b226a9ff5cf8874e"
+      "commit": "b8e605f8ee37fb79abf99bee1e947b8d66480633"
     }
   },
   "artemis_image": {

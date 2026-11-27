@@ -77,6 +77,7 @@ class Container:
     restart_count: int
     oneoff: bool
     created: Optional[datetime.datetime] = None
+    started: Optional[datetime.datetime] = None  # the last (re)start
 
 
 # Services that exit after each run by design and are started again by `restart: always`:
@@ -355,6 +356,7 @@ class Ops:
                     restart_count=int(c.get("RestartCount", 0)),
                     oneoff=labels.get("com.docker.compose.oneoff") == "True",
                     created=parse_docker_time(c.get("Created", "")),
+                    started=parse_docker_time(c.get("State", {}).get("StartedAt", "")),
                 )
             )
         return result

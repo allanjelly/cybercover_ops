@@ -61,7 +61,7 @@ with the compose plugin, on an x86_64 host.
 | `./ops checkout` | Checks out the lock's commits (detached). Refuses, changing nothing, if any checkout has local changes. |
 | `./ops build-extra` | Builds the Artemis-modules-extra images from the pinned Artemis image, verifies they are based on it, and tags them for the lock. Once per machine and lock. `--no-cache` to rebuild from scratch. |
 | `./ops start` | Writes the proxy configuration, pulls missing pinned images by digest, then `compose up -d --remove-orphans --no-build --pull never`, waits (`--wait`, default 180 s, with a countdown; Ctrl+C skips to the check) and runs `status`. Refuses if the checkouts differ from the lock or the extra images are missing. |
-| `./ops status` | Compares the checkouts and every container's image with the lock; reports containers that are not running, have restarted, are missing, or do not belong to the compose files, and checks that containers reach the internet (TLS to github.com from `web`). Exit status 1 on any problem. |
+| `./ops status` | Compares the checkouts and every container's image with the lock; reports containers that are not running, have restarted, are missing, or do not belong to the compose files; checks that containers reach the internet (TLS to github.com from `web`), that the Artemis and reports APIs answer and that the Cybercover modules are registered. Exit status 1 on any problem. |
 | `./ops stop` | `compose down --remove-orphans`, then removes any remaining container of the project (inactive profiles, one-off `run` containers). Never removes volumes. |
 | `./ops stop --emergency` | First disables restart loops (`docker update --restart=no`) and kills all containers, then as `stop`. For a server that barely responds. |
 | `./ops pin` | Writes the lock file from the current checkouts and images (see below). |
@@ -174,8 +174,7 @@ With Docker Desktop, the proxy sees local requests as coming from the Docker net
 The test server is updated with `./ops update`; the tested lock is then committed and pushed, and
 production runs exactly that lock with `./ops apply`. Servers never push.
 
-**Not yet:** the candidate is not tested before it is applied (requirements R4). `update` says so.
-Read the summary, especially the `env.example` diff, before confirming.
+Read the summary, especially the `env.example` diff, before confirming: settings are not tested.
 
 ### On the test server
 
@@ -188,12 +187,20 @@ Read the summary, especially the `env.example` diff, before confirming.
 1. refuses while Artemis has pending tasks, and if the checkouts differ from the lock;
 2. fetches the four repositories. For Artemis it takes the newest commit of `main` that has a published
    `certpl/artemis:<commit>` image (not every commit gets one), for the others the newest `main`;
-3. pulls the candidate image, builds the Artemis-modules-extra images from it in a separate compose
-   project, in worktrees under `.candidate/`, and tags them for the new lock. The running Artemis is
-   not touched. Third-party images keep their digests unless `--refresh`;
-4. prints the summary: commits old -> new with their log, changed images, Artemis' `env.example`
+3. checks out the candidate in worktrees under `.candidate/` (the running Artemis is not touched) and
+   checks its configuration: `MODULES_DISABLED_BY_DEFAULT` in `.env` against Artemis' new default, a
+   restored `api_scanner` module, the archiver age, the reporter mounts of `cybercover_reports` against
+   Artemis-modules-extra, no WPScan;
+4. pulls the candidate image, builds the Artemis-modules-extra images from it in a separate compose
+   project and tags them for the new lock. Third-party images keep their digests unless `--refresh`;
+5. runs both add-ons' test suites (`tests/run_in_docker.sh`, throwaway containers) on the candidate's
+   code and image, including their compatibility tests (`tests/test_compat.py`). A failed check or test
+   changes nothing: `update` lists the problems, the candidate commits and the Artemis commits that
+   touched the internals the add-ons use, and exits with status 1. `--skip-tests` exists for
+   exceptional cases and is logged;
+6. prints the summary: commits old -> new with their log, changed images, Artemis' `env.example`
    diff. Asks for confirmation (`--yes` to skip);
-5. checks the pending tasks again, saves the current lock as `cybercover.lock.previous.json`, writes
+7. checks the pending tasks again, saves the current lock as `cybercover.lock.previous.json`, writes
    the new lock, checks out the new commits and runs `start` (including `status`).
 
 Every attempt is logged to `logs/update-<time>.log` (output, commands, Docker versions). Declining, or
@@ -237,6 +244,10 @@ developer machine); then `./ops build-extra` and `./ops start`.
   connection shows it. Modules that download data at start (drupal, joomla and moodle scanners clone
   endoflife.date) then restart in a loop, and scans reach nothing.
 - An external command hangs: `ops` gives up after 120 s (queries) or an hour (clone, pull) and names it.
+- Restarts within the first 10 minutes after a container was created (e.g. the drupal, joomla and
+  moodle scanners, whose clone of endoflife.date times out while everything starts) are only a
+  warning once the container has run 5 minutes without one; right after `start` they are still a
+  problem, with a hint to run `./ops status` again. Docker never resets the restart count.
 - `autoarchiver` exits after every run (once per `AUTOARCHIVER_INTERVAL_SECONDS`, default an hour)
   and is restarted by Docker; `status` reports it only when it restarts more often than that.
 - The proxy does not get a certificate: `docker logs artemis-cybercover-proxy-1`; check the A record
