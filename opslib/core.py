@@ -268,6 +268,16 @@ class Ops:
             services.append(Service(name, kind, image))
         return services
 
+    def addon_services(self, repo_name: str) -> List[str]:
+        """The services an add-on's own docker-compose.yml defines (active profiles only). Matching containers
+        by mount paths is unreliable: Docker Desktop rewrites the host paths of some bind mounts."""
+        out = self.r.run(
+            ["docker", "compose", "-p", self.project, "--project-directory", ".", "-f", f"{repo_name}/docker-compose.yml",
+             "--profile", PROFILE, "config", "--services"],
+            cwd=str(self.dir),
+        ).stdout
+        return out.split()
+
     def compose_image_name(self, service: str) -> str:
         """The name compose gives the image of a service that has a build section and no image."""
         return f"{self.project}-{service}".lower()

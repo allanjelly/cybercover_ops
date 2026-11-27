@@ -768,6 +768,33 @@ class StartupRestartsTest(unittest.TestCase):
         self.assertEqual(rc, 1)
 
 
+class AddonRestartTest(unittest.TestCase):
+    def ops(self, containers):
+        ops = FakeOps(containers=containers)
+        ops.addon_services = lambda name: {"cybercover_reports": ["cybercover-reports"],
+                                           "cybercover_incremental": ["karton-cybercover-nuclei"]}[name]
+        return ops
+
+    def test_containers_of_a_moved_addon_are_restarted(self):
+        lock = make_lock()
+        new = lockmod.parse(lock.to_json())
+        new.repos["cybercover_reports"] = Repo("cybercover_reports", "u", "9" * 40)
+        ops = self.ops([
+            Container("artemis-cybercover-reports-1", "cybercover-reports", "id", "running", 0, False),
+            Container("artemis-karton-cybercover-nuclei-1", "karton-cybercover-nuclei", "id", "running", 0, False),
+            Container("artemis-web-1", "web", "id", "running", 0, False),
+        ])
+        ops.checkouts = lambda l: [Checkout(l.repos[n], True, lock.repos[n].commit, "") for n in REPO_NAMES]
+        quiet(cli.check_out_and_restart_addons, ops, new)
+        self.assertIn(["docker", "restart", "artemis-cybercover-reports-1"], ops.r.calls)
+        self.assertIn(["check_out", "cybercover_reports"], ops.r.calls)
+
+    def test_nothing_restarted_when_no_addon_moved(self):
+        ops = self.ops([Container("artemis-cybercover-reports-1", "cybercover-reports", "id", "running", 0, False)])
+        quiet(cli.check_out_and_restart_addons, ops, make_lock())
+        self.assertFalse(any(c[:2] == ["docker", "restart"] for c in ops.r.calls))
+
+
 class StopTest(unittest.TestCase):
     def test_never_removes_volumes_and_cleans_leftovers(self):
         lock = make_lock()

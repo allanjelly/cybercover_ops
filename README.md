@@ -201,7 +201,9 @@ Read the summary, especially the `env.example` diff, before confirming: settings
 6. prints the summary: commits old -> new with their log, changed images, Artemis' `env.example`
    diff. Asks for confirmation (`--yes` to skip);
 7. checks the pending tasks again, saves the current lock as `cybercover.lock.previous.json`, writes
-   the new lock, checks out the new commits and runs `start` (including `status`).
+   the new lock, checks out the new commits and runs `start` (including `status`). Containers of an add-on
+   whose commit changed are restarted, so they load the new code (it is mounted, and `compose up` does
+   not recreate a container whose configuration is unchanged); `rollback` and `apply` do the same.
 
 Every attempt is logged to `logs/update-<time>.log` (output, commands, Docker versions). Declining, or
 an error before the confirmation, changes nothing; the built images stay tagged for the next attempt.

@@ -14,7 +14,7 @@ from . import update as upd
 from .out import info, log_to, warn
 from . import out
 from .core import ARTEMIS_LATEST, OUTBOUND_SERVICE, Checkout, Ops, addon
-from .lock import CORE_REPOS, REPO_NAMES, Lock, Repo
+from .lock import ADDON_REPOS, CORE_REPOS, REPO_NAMES, Lock, Repo
 from .sh import OpsError, Runner
 
 OPS_DIR = Path(__file__).resolve().parent.parent
@@ -443,6 +443,22 @@ def confirm(question: str, yes: bool) -> bool:
     return answer in ("y", "yes", "t", "tak")
 
 
+def check_out_and_restart_addons(ops: Ops, lock: Lock) -> None:
+    """Check out the lock. The add-ons' code is mounted into running containers and loaded once at
+    start, and `compose up` does not recreate a container whose configuration did not change: restart
+    those that mount a checkout which moved."""
+    before = {c.repo.name: c.head for c in ops.checkouts(lock)}
+    cmd_checkout(ops, lock, argparse.Namespace(dev=False))
+    moved = [n for n in ADDON_REPOS if before.get(n) != lock.repos[n].commit]
+    if not moved:
+        return
+    services = {svc for name in moved for svc in ops.addon_services(name)}
+    names = sorted(c.name for c in ops.containers() if c.status == "running" and c.service in services and not c.oneoff)
+    if names:
+        info(f"Restarting {len(names)} containers to load the new add-on code: {', '.join(names)}")
+        ops.r.run(["docker", "restart", *names], timeout=600)
+
+
 def build_missing_extra_images(ops: Ops, lock: Lock, services, no_cache: bool = False) -> None:
     build = [s.name for s in services if s.kind == "build"]
     if no_cache or upd.missing_extra_images(ops, lock, build):
@@ -528,7 +544,7 @@ def run_update(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
         lockmod.save(LOCK_PATH, draft)
         applied = True
         info(f"Wrote {LOCK_PATH.name}; the previous lock is in {PREVIOUS_LOCK_PATH.name} (./ops rollback)")
-        cmd_checkout(ops, draft, argparse.Namespace(dev=False))
+        check_out_and_restart_addons(ops, draft)
         rc = cmd_start(ops, draft, start_args(args.wait))
     finally:
         upd.remove_candidate(ops, cand)
@@ -574,7 +590,7 @@ def run_rollback(ops: Ops, current: Lock, previous: Lock, args: argparse.Namespa
     if not confirm("Roll back to this lock?", args.yes):
         info("Not rolled back; nothing was changed.")
         return 1
-    cmd_checkout(ops, previous, argparse.Namespace(dev=False))
+    check_out_and_restart_addons(ops, previous)
     lockmod.save(PREVIOUS_LOCK_PATH, current)  # swapped, so a second rollback undoes the first
     lockmod.save(LOCK_PATH, previous)
     build_missing_extra_images(ops, previous, ops.services(previous))
@@ -595,7 +611,7 @@ def run_apply(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
         info("--force: not checking for pending tasks")
     else:
         refuse_if_pending(ops, "apply runs")
-    cmd_checkout(ops, lock, argparse.Namespace(dev=False))
+    check_out_and_restart_addons(ops, lock)
     build_missing_extra_images(ops, lock, ops.services(lock))
     return cmd_start(ops, lock, start_args(args.wait))
 
