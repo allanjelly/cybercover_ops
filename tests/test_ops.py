@@ -302,6 +302,43 @@ class StatusTest(unittest.TestCase):
         self.assertIn("none restarting", out)
 
 
+class ExpectedRestartsTest(unittest.TestCase):
+    NOW = __import__("datetime").datetime(2026, 11, 27, 12, 0, tzinfo=__import__("datetime").timezone.utc)
+
+    def container(self, service, restarts, hours_ago):
+        import datetime
+        created = self.NOW - datetime.timedelta(hours=hours_ago)
+        return Container(f"artemis-{service}-1", service, "id", "running", restarts, False, created)
+
+    def test_autoarchiver_restarts_about_once_per_interval(self):
+        ops = FakeOps()
+        self.assertEqual(ops.allowed_restarts(self.container("autoarchiver", 11, 11.5), self.NOW), 12)
+        self.assertEqual(ops.allowed_restarts(self.container("web", 1, 11.5), self.NOW), 0)
+        self.assertEqual(ops.allowed_restarts(Container("a", "autoarchiver", "id", "running", 3, False), self.NOW), 0)
+
+    def test_interval_from_env(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, ".env").write_text('AUTOARCHIVER_INTERVAL_SECONDS="600"\n')
+            ops = Ops(Path(d), FakeRunner())
+            self.assertEqual(ops.allowed_restarts(self.container("autoarchiver", 0, 1), self.NOW), 7)
+
+    def test_status(self):
+        lock = make_lock()
+        services = [Service("autoarchiver", "artemis", lock.artemis_image)]
+        images = {lock.artemis_image_by_digest: "id"}
+        normal = FakeOps(services=services, images=images, containers=[self.container("autoarchiver", 11, 11.5)])
+        normal.checkouts = lambda lock: [Checkout(lock.repos[n], True, lock.repos[n].commit, "") for n in REPO_NAMES]
+        from unittest import mock
+
+        with mock.patch.object(cli, "utcnow", return_value=self.NOW):
+            rc, _ = quiet(cli.report_status, normal, lock, services)
+            self.assertEqual(rc, 0)
+            looping = FakeOps(services=services, images=images, containers=[self.container("autoarchiver", 40, 2)])
+            rc, out = quiet(cli.report_status, looping, lock, services)
+            self.assertEqual(rc, 1)
+            self.assertIn("restarted 40x", out)
+
+
 class StopTest(unittest.TestCase):
     def test_never_removes_volumes_and_cleans_leftovers(self):
         lock = make_lock()

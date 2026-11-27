@@ -192,6 +192,8 @@ so `build-extra` is not needed again for them.
 ## If something goes wrong
 
 - `start` or `status` reports a restarting container: `docker logs --tail=40 <container>`.
+- `autoarchiver` exits after every run (once per `AUTOARCHIVER_INTERVAL_SECONDS`, default an hour)
+  and is restarted by Docker; `status` reports it only when it restarts more often than that.
 - The proxy does not get a certificate: `docker logs artemis-cybercover-proxy-1`; check the A record
   (`getent hosts <name>`) and that port 80 is reachable from the internet. Go back to
   `tls = acme-staging` while debugging, to stay within Let's Encrypt's limits.

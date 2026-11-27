@@ -1,6 +1,7 @@
 """./ops: run Artemis and the Cybercover add-ons at the versions pinned in cybercover.lock.json."""
 
 import argparse
+import datetime
 import sys
 import time
 from pathlib import Path
@@ -16,6 +17,10 @@ OPS_DIR = Path(__file__).resolve().parent.parent
 LOCK_PATH = OPS_DIR / "cybercover.lock.json"
 LOCAL_CONF = OPS_DIR / "local.conf"  # per machine, never committed: see local.conf.example
 DEFAULT_WAIT = 180
+
+
+def utcnow() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
 
 
 def info(msg: str) -> None:
@@ -235,6 +240,7 @@ def report_status(ops: Ops, lock: Lock, services=None, dev: bool = False) -> int
     expected = ops.expected_image_ids(lock, services)
     containers = [c for c in ops.containers() if not c.oneoff]
     by_service = {c.service: c for c in containers}
+    now = utcnow()
     info("Containers:")
     for svc in services:
         c = by_service.get(svc.name)
@@ -247,7 +253,7 @@ def report_status(ops: Ops, lock: Lock, services=None, dev: bool = False) -> int
             notes.append("image differs from the lock")
         if c.status != "running":
             notes.append(f"status {c.status}")
-        if c.restart_count:
+        if c.restart_count > ops.allowed_restarts(c, now):
             notes.append(f"restarted {c.restart_count}x (docker logs --tail=40 {c.name})")
         if notes:
             failures += 1

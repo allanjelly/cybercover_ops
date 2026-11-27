@@ -1,5 +1,6 @@
 """Git, compose and image operations on the Artemis directory."""
 
+import datetime
 import json
 import os
 import platform
@@ -61,6 +62,24 @@ class Container:
     status: str
     restart_count: int
     oneoff: bool
+    created: Optional[datetime.datetime] = None
+
+
+# Services that exit after each run by design and are started again by `restart: always`:
+# service -> (.env variable with the interval in seconds, its Artemis default).
+EXITS_BY_DESIGN = {
+    # artemis/autoarchiver/autoarchiver.py: archives once, sleeps the interval, exits.
+    "autoarchiver": ("AUTOARCHIVER_INTERVAL_SECONDS", 3600),
+}
+
+
+def parse_docker_time(value: str) -> Optional[datetime.datetime]:
+    """Docker's RFC 3339 timestamps carry nanoseconds, which datetime does not accept."""
+    try:
+        base = value.split(".")[0].rstrip("Z")
+        return datetime.datetime.strptime(base, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+    except (ValueError, AttributeError):
+        return None
 
 
 class Ops:
@@ -108,6 +127,25 @@ class Ops:
             raise OpsError(f"{self.dir} does not look like the Artemis directory")
         if not (self.dir / ".env").exists():
             raise OpsError(f"{self.dir / '.env'} does not exist: copy env.example and configure it first")
+
+    def env_value(self, key: str) -> Optional[str]:
+        path = self.dir / ".env"
+        if not path.exists():
+            return None
+        for line in path.read_text().splitlines():
+            k, sep, value = line.partition("=")
+            if sep and k.strip() == key:
+                return value.strip().strip("'\"")
+        return None
+
+    def allowed_restarts(self, c: "Container", now: datetime.datetime) -> int:
+        """Restarts that are normal for this container: about one per interval for EXITS_BY_DESIGN."""
+        if c.service not in EXITS_BY_DESIGN or c.created is None:
+            return 0
+        key, default = EXITS_BY_DESIGN[c.service]
+        raw = self.env_value(key)
+        interval = int(raw) if raw and raw.isdigit() and int(raw) > 0 else default
+        return int((now - c.created).total_seconds() // interval) + 1
 
     def env_warnings(self, lock: Lock) -> List[str]:
         warnings = []
@@ -273,6 +311,7 @@ class Ops:
                     status=c.get("State", {}).get("Status", "?"),
                     restart_count=int(c.get("RestartCount", 0)),
                     oneoff=labels.get("com.docker.compose.oneoff") == "True",
+                    created=parse_docker_time(c.get("Created", "")),
                 )
             )
         return result
