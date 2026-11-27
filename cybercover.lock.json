@@ -3,11 +3,11 @@
   "repos": {
     "Artemis": {
       "url": "https://github.com/CERT-Polska/Artemis/",
-      "commit": "8a79b34ca808a973d34a4ad713272cecc176e1a7"
+      "commit": "e5e0167b96915e743b0dd2f85fa4b6373f6dea4d"
     },
     "Artemis-modules-extra": {
       "url": "https://github.com/CERT-Polska/Artemis-modules-extra/",
-      "commit": "6dd92f123957801cd19658f8a5a22ac38d0b59a8"
+      "commit": "3380795e027ae9a1dead276a4fcf8802fac2cb37"
     },
     "cybercover_incremental": {
       "url": "https://github.com/allanjelly/cybercover_incremental.git",
@@ -20,13 +20,13 @@
   },
   "artemis_image": {
     "repository": "certpl/artemis",
-    "tag": "8a79b34ca808a973d34a4ad713272cecc176e1a7",
-    "digest": "sha256:f07eeca23bcd0d8a5e57e6a26f6bfe43046ee47ef7b6305843620c1c7efc0fb2"
+    "tag": "e5e0167b96915e743b0dd2f85fa4b6373f6dea4d",
+    "digest": "sha256:41700a88c51b955761d305d643de63c11b183ce6d40e3415b7f171884c1d8bca"
   },
   "images": {
     "adobe/s3mock:latest": "sha256:ab01a6946750f451ca215a47e91030695b260e4003b8a5a6201d25029b8fca92",
     "caddy:2.11.9": "sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b",
-    "certpl/karton-dashboard:f719024c3387bab39c21f890af369afb5943d3cf": "sha256:ed9b671e7ff874b819e5613251cc9b5ad5fe2caa1ea3276d7e9a5ac07cf9614f",
+    "certpl/karton-dashboard:latest": "sha256:7035770c74902cb48a569060dad3b549279ae48a94961caba372735c7f2e76e8",
     "certpl/karton-system:v5.3.3": "sha256:ad16b9f3ecd8c590b8a85402d95c88802b5157b8fba1464d4b31c036892d889e",
     "postgres:16": "sha256:933463a6c8eba2b9f5cd414138738cd8d5519cd2c471214c222652f547a66a32",
     "redis:7.2.4": "sha256:5a93f6b2e391b78e8bd3f9e7e1e1e06aeb5295043b4703fb88392835cec924a0"
