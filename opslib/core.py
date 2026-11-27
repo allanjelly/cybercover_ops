@@ -23,6 +23,20 @@ OPS_REL = "cybercover_ops"  # this repository, relative to the Artemis directory
 PROXY_COMPOSE = f"{OPS_REL}/compose/proxy.yaml"
 PROXY_GENERATED = f"{OPS_REL}/.generated/proxy"  # must match the volume in compose/proxy.yaml
 MIN_COMPOSE = (2, 24, 4)  # `!override` in compose/proxy.yaml
+OUTBOUND_SERVICE = "web"  # any service running the Artemis image (it has python3)
+OUTBOUND_PROBE = """
+import socket, ssl, sys
+try:
+    raw = socket.create_connection(("github.com", 443), timeout=10)
+    tls = ssl.create_default_context().wrap_socket(raw, server_hostname="github.com")
+    tls.settimeout(10)
+    tls.sendall(b"HEAD / HTTP/1.1\\r\\nHost: github.com\\r\\nConnection: close\\r\\n\\r\\n")
+    if not tls.recv(64).startswith(b"HTTP/"):
+        raise RuntimeError("no HTTP answer")
+except Exception as e:
+    print(f"{type(e).__name__}: {e}")
+    sys.exit(1)
+"""
 
 
 @dataclass
@@ -83,10 +97,21 @@ def parse_docker_time(value: str) -> Optional[datetime.datetime]:
 
 
 class Ops:
-    def __init__(self, artemis_dir: Path, runner: Runner, proxy: Optional[ProxyConfig] = None) -> None:
+    def __init__(
+        self,
+        artemis_dir: Path,
+        runner: Runner,
+        proxy: Optional[ProxyConfig] = None,
+        project: str = PROJECT,
+        ops_compose: str = PROXY_COMPOSE,
+    ) -> None:
+        """project and ops_compose differ only for an update candidate (a separate compose project in
+        a worktree, with this repository's compose file given by an absolute path)."""
         self.dir = artemis_dir
         self.r = runner
         self.proxy = proxy
+        self.project = project
+        self.ops_compose = ops_compose
         self._compose_checked = False
 
     # --- git -------------------------------------------------------------------------------------
@@ -123,8 +148,15 @@ class Ops:
     def check_host(self) -> None:
         if platform.machine() not in ("x86_64", "AMD64"):
             raise OpsError(f"Artemis needs an x86_64 host (some modules are x86-only); this is {platform.machine()}")
-        if not (self.dir / "docker-compose.yaml").exists() or not (self.dir / "scripts/find_docker_compose_files").exists():
-            raise OpsError(f"{self.dir} does not look like the Artemis directory")
+        missing = [f for f in ("docker-compose.yaml", "scripts/find_docker_compose_files") if not (self.dir / f).exists()]
+        if missing:
+            hint = ""
+            if (self.dir / ".git").exists():
+                hint = f"\nIf it was deleted from the Artemis checkout, restore it: git -C {self.dir} checkout -- {' '.join(missing)}"
+            raise OpsError(
+                f"{self.dir} does not look like the Artemis directory: missing {', '.join(missing)}. "
+                "cybercover_ops must be cloned inside the Artemis checkout." + hint
+            )
         if not (self.dir / ".env").exists():
             raise OpsError(f"{self.dir / '.env'} does not exist: copy env.example and configure it first")
 
@@ -187,7 +219,7 @@ class Ops:
         """The compose command. all_profiles also includes the proxy when it is not configured here
         (for `pin`, so the lock covers every machine)."""
         self.check_compose_version()
-        cmd = ["docker", "compose", "-p", PROJECT, *self.compose_files(), "-f", PROXY_COMPOSE, "--profile", PROFILE]
+        cmd = ["docker", "compose", "-p", self.project, *self.compose_files(), "-f", self.ops_compose, "--profile", PROFILE]
         if self.proxy or all_profiles:
             cmd += ["--profile", proxymod.PROFILE]
         return cmd
@@ -235,10 +267,9 @@ class Ops:
             services.append(Service(name, kind, image))
         return services
 
-    @staticmethod
-    def compose_image_name(service: str) -> str:
+    def compose_image_name(self, service: str) -> str:
         """The name compose gives the image of a service that has a build section and no image."""
-        return f"{PROJECT}-{service}".lower()
+        return f"{self.project}-{service}".lower()
 
     # --- images ----------------------------------------------------------------------------------
 
@@ -290,6 +321,18 @@ class Ops:
             else:
                 expected[svc.name] = None
         return expected
+
+    # --- network -------------------------------------------------------------------------------
+
+    def check_outbound(self, container: str) -> Optional[str]:
+        """None if the container reaches the internet (TLS to github.com and an HTTP answer), else why not.
+
+        DNS inside a container works even without NAT (Docker's resolver asks via the host), so only a
+        real connection shows a missing MASQUERADE rule, e.g. with "iptables": false in daemon.json."""
+        res = self.r.run(["docker", "exec", container, "python3", "-c", OUTBOUND_PROBE], check=False, timeout=60)
+        if res.returncode == 0:
+            return None
+        return (res.stdout.strip() or res.stderr.strip() or f"exit status {res.returncode}").splitlines()[-1]
 
     # --- containers ------------------------------------------------------------------------------
 

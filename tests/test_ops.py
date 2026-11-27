@@ -302,6 +302,260 @@ class StatusTest(unittest.TestCase):
         self.assertIn("none restarting", out)
 
 
+class RunnerTimeoutTest(unittest.TestCase):
+    def test_captured_command_gets_a_default_timeout(self):
+        from unittest import mock
+        from opslib import sh
+
+        with mock.patch.object(sh, "DEFAULT_CAPTURE_TIMEOUT", 0.2):
+            with self.assertRaises(OpsError) as e:
+                sh.Runner().run(["sleep", "5"])
+        self.assertIn("timed out", str(e.exception))
+        self.assertIn("sleep 5", str(e.exception))
+
+    def test_explicit_timeout_wins(self):
+        from opslib import sh
+
+        self.assertEqual(sh.Runner().run(["true"], timeout=5).returncode, 0)
+
+
+class WaitTest(unittest.TestCase):
+    def test_counts_down(self):
+        from unittest import mock
+
+        with mock.patch.object(cli.time, "sleep") as sleep:
+            _, out = quiet(cli.wait, 70)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [30, 30, 10])
+        self.assertIn("40s left", out)
+        self.assertIn("10s left", out)
+        self.assertNotIn(" 0s left", out)
+
+    def test_ctrl_c_skips_to_the_check(self):
+        from unittest import mock
+
+        with mock.patch.object(cli.time, "sleep", side_effect=KeyboardInterrupt):
+            rc, out = quiet(cli.wait, 180)
+        self.assertIsNone(rc)
+        self.assertIn("skipped", out)
+
+
+class OutboundTest(unittest.TestCase):
+    def status(self, exec_result):
+        lock = make_lock()
+        services = [Service("web", "artemis", lock.artemis_image)]
+        ops = FakeOps(
+            services=services,
+            images={lock.artemis_image_by_digest: "id-a"},
+            containers=[Container("artemis-web-1", "web", "id-a", "running", 0, False)],
+        )
+        ops.r = FakeRunner({("docker", "exec"): exec_result})
+        rc, out = quiet(cli.report_status, ops, lock, services)
+        return rc, out, ops.r.calls
+
+    def test_reachable(self):
+        rc, out, calls = self.status(ok())
+        self.assertEqual(rc, 0)
+        self.assertIn("reach the internet", out)
+        probe = next(c for c in calls if c[:2] == ["docker", "exec"])
+        self.assertEqual(probe[2], "artemis-web-1")
+
+    def test_unreachable_is_a_problem(self):
+        rc, out, _ = self.status(Result(1, "TimeoutError: timed out\n", ""))
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot reach the internet", out)
+        self.assertIn("TimeoutError: timed out", out)
+        self.assertIn('"iptables": false', out)
+
+    def test_probe_compiles(self):
+        from opslib.core import OUTBOUND_PROBE
+
+        compile(OUTBOUND_PROBE, "probe", "exec")
+
+
+class UpdateHelpersTest(unittest.TestCase):
+    def test_newest_commit_with_a_published_image(self):
+        from opslib import update as upd
+
+        shas = ["3" * 40, "4" * 40, "5" * 40]
+        runner = FakeRunner(
+            {
+                ("git", "-C", "/artemis", "rev-list"): ok("\n".join(shas) + "\n"),
+                ("docker", "manifest", "inspect", f"certpl/artemis:{shas[0]}"): Result(1, "", "no such manifest"),
+                ("docker", "manifest", "inspect", f"certpl/artemis:{shas[1]}"): ok("{}"),
+            }
+        )
+        sha, skipped = upd.choose_artemis_commit(Ops(Path("/artemis"), runner), Path("/artemis"), None)
+        self.assertEqual((sha, skipped), (shas[1], [shas[0]]))
+
+    def test_explicit_commit_must_have_an_image(self):
+        from opslib import update as upd
+
+        runner = FakeRunner(
+            {
+                ("git", "-C", "/artemis", "rev-parse"): ok("6" * 40 + "\n"),
+                ("docker", "manifest", "inspect"): Result(1, "", "no such manifest"),
+            }
+        )
+        with self.assertRaises(OpsError):
+            upd.choose_artemis_commit(Ops(Path("/artemis"), runner), Path("/artemis"), "666666")
+
+    def test_summary(self):
+        from opslib import update as upd
+
+        current = make_lock()
+        new = lockmod.parse(current.to_json())
+        new.repos["Artemis"] = Repo("Artemis", current.repos["Artemis"].url, "b" * 40)
+        new.images["caddy:2"] = "sha256:" + "c" * 64
+        runner = FakeRunner(
+            {
+                ("git", "-C", "/artemis", "merge-base"): ok(),
+                ("git", "-C", "/artemis", "log"): ok("bbbbbbb Fix\naaaaaaa Feature\n"),
+                ("git", "-C", "/artemis", "diff"): ok("-POSTGRES_CONN_STR=postgresql://\n+POSTGRES_CONN_STR=postgresql+psycopg2://\n"),
+            }
+        )
+        text = "\n".join(upd.summary(Ops(Path("/artemis"), runner), current, new))
+        self.assertIn(f"Artemis: {A[:12]} -> {'b' * 12} (2 commits)", text)
+        self.assertIn("bbbbbbb Fix", text)
+        self.assertIn("cybercover_reports: " + R[:12] + " (unchanged)", text)
+        self.assertIn("caddy:2: none", text)
+        self.assertIn("+POSTGRES_CONN_STR=postgresql+psycopg2://", text)
+
+    def test_summary_flags_a_downgrade(self):
+        from opslib import update as upd
+
+        current = make_lock()
+        new = lockmod.parse(current.to_json())
+        new.repos["cybercover_reports"] = Repo("cybercover_reports", "u", "9" * 40)
+        runner = FakeRunner({("git", "-C", "/artemis/cybercover_reports", "merge-base"): Result(1, "", "")})
+        text = "\n".join(upd.summary(Ops(Path("/artemis"), runner), current, new))
+        self.assertIn("NOT a fast-forward", text)
+
+    def test_refuse_if_pending(self):
+        from unittest import mock
+
+        ops = FakeOps()
+        with mock.patch.object(cli.upd, "pending_tasks", return_value=3):
+            with self.assertRaises(OpsError):
+                cli.refuse_if_pending(ops, "update runs")
+        with mock.patch.object(cli.upd, "pending_tasks", return_value=None):
+            rc, out = quiet(cli.refuse_if_pending, ops, "update runs")
+        self.assertIn("does not answer", out)
+
+
+class UpdateCommandTest(unittest.TestCase):
+    """The orchestration of update and rollback, with the heavy steps replaced."""
+
+    def setUp(self):
+        from unittest import mock
+
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        self.current = make_lock()
+        lockmod.save(d / "lock.json", self.current)
+        self.patches = [
+            mock.patch.object(cli, "LOCK_PATH", d / "lock.json"),
+            mock.patch.object(cli, "PREVIOUS_LOCK_PATH", d / "previous.json"),
+            mock.patch.object(cli, "LOG_DIR", d / "logs"),
+            mock.patch.object(cli, "CANDIDATE_DIR", d / "candidate"),
+            mock.patch.object(cli.upd, "pending_tasks", return_value=0),
+            mock.patch.object(cli.upd, "fetch"),
+            mock.patch.object(cli.upd, "choose_artemis_commit", return_value=("b" * 40, [])),
+            mock.patch.object(cli.upd, "resolve", side_effect=lambda ops, path, rev: {"Artemis-modules-extra": E}.get(path.name, "c" * 40)),
+            mock.patch.object(cli.upd, "create_candidate", return_value=None),
+            mock.patch.object(cli.upd, "remove_candidate"),
+            mock.patch.object(cli.upd, "candidate_ops", side_effect=lambda ops, cand: ops),
+            mock.patch.object(cli.upd, "summary", return_value=["summary line"]),
+            mock.patch.object(cli, "pin_artemis_image", side_effect=lambda ops, draft: setattr(draft, "artemis_image_digest", "sha256:" + "e" * 64)),
+            mock.patch.object(cli, "pin_images", side_effect=lambda ops, draft, current, refresh: dict(current.images)),
+            mock.patch.object(cli, "build_missing_extra_images"),
+        ]
+        for p in self.patches:
+            p.start()
+        self.start = mock.patch.object(cli, "cmd_start", return_value=0).start()
+        self.addCleanup(mock.patch.stopall)
+        self.addCleanup(self.tmp.cleanup)
+
+    def args(self, **kw):
+        defaults = dict(artemis=None, extra=None, incremental=None, reports=None, refresh=False, no_cache=False, yes=True, wait=0)
+        defaults.update(kw)
+        return argparse.Namespace(**defaults)
+
+    def test_applied(self):
+        ops = FakeOps()
+        # The live checkouts are at the current lock until update checks out the new one.
+        ops.checkouts = lambda lock: [Checkout(lock.repos[n], True, self.current.repos[n].commit, "") for n in REPO_NAMES]
+        rc, out = quiet(cli.cmd_update, ops, self.current, self.args())
+        self.assertEqual(rc, 0)
+        new = lockmod.load(cli.LOCK_PATH)
+        self.assertEqual(new.repos["Artemis"].commit, "b" * 40)
+        self.assertEqual(new.repos["cybercover_reports"].commit, "c" * 40)
+        self.assertEqual(lockmod.load(cli.PREVIOUS_LOCK_PATH).repos["Artemis"].commit, A)
+        self.assertIn("NOT tested", out)
+        self.assertEqual(self.start.call_count, 1)
+        self.assertIn(["check_out", "Artemis"], ops.r.calls)
+        self.assertTrue(any(f.read_text().count("summary line") for f in cli.LOG_DIR.iterdir()))
+
+    def test_declined_changes_nothing(self):
+        from unittest import mock
+
+        ops = FakeOps()
+        with mock.patch.object(cli, "confirm", return_value=False):
+            rc, out = quiet(cli.cmd_update, ops, self.current, self.args(yes=False))
+        self.assertEqual(rc, 1)
+        self.assertEqual(lockmod.load(cli.LOCK_PATH).repos["Artemis"].commit, A)
+        self.assertFalse(cli.PREVIOUS_LOCK_PATH.exists())
+        self.assertFalse(any(c[0] == "check_out" for c in ops.r.calls))
+        self.start.assert_not_called()
+        cli.upd.remove_candidate.assert_called_once()
+
+    def test_already_newest(self):
+        from unittest import mock
+
+        with mock.patch.object(cli.upd, "choose_artemis_commit", return_value=(A, [])), mock.patch.object(
+            cli.upd, "resolve", side_effect=lambda ops, path, rev: {"Artemis-modules-extra": E, "cybercover_incremental": I, "cybercover_reports": R}[path.name]
+        ):
+            rc, out = quiet(cli.cmd_update, FakeOps(), self.current, self.args())
+        self.assertEqual(rc, 0)
+        self.assertIn("nothing to do", out)
+        cli.upd.create_candidate.assert_not_called()
+
+    def test_refused_while_scanning(self):
+        from unittest import mock
+
+        with mock.patch.object(cli.upd, "pending_tasks", return_value=12):
+            result, _ = quiet(cli.cmd_update, FakeOps(), self.current, self.args())
+        self.assertIsInstance(result, OpsError)
+        cli.upd.fetch.assert_not_called()
+
+    def test_rollback_swaps_the_locks(self):
+        quiet(cli.cmd_update, FakeOps(), self.current, self.args())
+        updated = lockmod.load(cli.LOCK_PATH)
+        rc, _ = quiet(cli.cmd_rollback, FakeOps(), updated, argparse.Namespace(yes=True, wait=0))
+        self.assertEqual(rc, 0)
+        self.assertEqual(lockmod.load(cli.LOCK_PATH).repos["Artemis"].commit, A)
+        self.assertEqual(lockmod.load(cli.PREVIOUS_LOCK_PATH).repos["Artemis"].commit, "b" * 40)
+
+    def test_rollback_without_previous_lock(self):
+        result, _ = quiet(cli.cmd_rollback, FakeOps(), self.current, argparse.Namespace(yes=True, wait=0))
+        self.assertIsInstance(result, OpsError)
+
+
+class HostCheckTest(unittest.TestCase):
+    def test_names_the_missing_file_and_how_to_restore_it(self):
+        import platform
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / ".git").mkdir()
+            (Path(d) / "scripts").mkdir()
+            (Path(d) / "scripts/find_docker_compose_files").write_text("")
+            with mock.patch.object(platform, "machine", return_value="x86_64"):
+                with self.assertRaises(OpsError) as e:
+                    Ops(Path(d), FakeRunner()).check_host()
+        self.assertIn("missing docker-compose.yaml", str(e.exception))
+        self.assertIn("checkout -- docker-compose.yaml", str(e.exception))
+
+
 class ExpectedRestartsTest(unittest.TestCase):
     NOW = __import__("datetime").datetime(2026, 11, 27, 12, 0, tzinfo=__import__("datetime").timezone.utc)
 

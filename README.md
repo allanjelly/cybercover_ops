@@ -2,7 +2,7 @@
 
 Runs Artemis, Artemis-modules-extra and the Cybercover add-ons (`cybercover_incremental`,
 `cybercover_reports`) at versions pinned together in [`cybercover.lock.json`](cybercover.lock.json).
-Upgrades are not part of this stage yet; see "Changing versions" for the manual procedure.
+`./ops update` moves the lock to newer commits; see "Changing versions".
 
 **This repository is public. Never commit `.env`, tokens, passwords or server addresses.**
 
@@ -60,11 +60,14 @@ with the compose plugin, on an x86_64 host.
 | `./ops install` | Clones missing checkouts, then `checkout`. |
 | `./ops checkout` | Checks out the lock's commits (detached). Refuses, changing nothing, if any checkout has local changes. |
 | `./ops build-extra` | Builds the Artemis-modules-extra images from the pinned Artemis image, verifies they are based on it, and tags them for the lock. Once per machine and lock. `--no-cache` to rebuild from scratch. |
-| `./ops start` | Writes the proxy configuration, pulls missing pinned images by digest, then `compose up -d --remove-orphans --no-build --pull never`, waits (`--wait`, default 180 s) and runs `status`. Refuses if the checkouts differ from the lock or the extra images are missing. |
-| `./ops status` | Compares the checkouts and every container's image with the lock; reports containers that are not running, have restarted, are missing, or do not belong to the compose files. Exit status 1 on any problem. |
+| `./ops start` | Writes the proxy configuration, pulls missing pinned images by digest, then `compose up -d --remove-orphans --no-build --pull never`, waits (`--wait`, default 180 s, with a countdown; Ctrl+C skips to the check) and runs `status`. Refuses if the checkouts differ from the lock or the extra images are missing. |
+| `./ops status` | Compares the checkouts and every container's image with the lock; reports containers that are not running, have restarted, are missing, or do not belong to the compose files, and checks that containers reach the internet (TLS to github.com from `web`). Exit status 1 on any problem. |
 | `./ops stop` | `compose down --remove-orphans`, then removes any remaining container of the project (inactive profiles, one-off `run` containers). Never removes volumes. |
 | `./ops stop --emergency` | First disables restart loops (`docker update --restart=no`) and kills all containers, then as `stop`. For a server that barely responds. |
 | `./ops pin` | Writes the lock file from the current checkouts and images (see below). |
+| `./ops update` | Moves the lock to the newest (or given) commits, builds their extra images, shows a summary, asks, then applies it (see "Changing versions"). |
+| `./ops rollback` | Goes back to the lock replaced by the last `update` (or `rollback`). |
+| `./ops apply` | Production: checks out the lock, builds missing extra images, starts. |
 
 `-v` before the command prints every executed command.
 
@@ -166,32 +169,74 @@ curl -s -o /dev/null -w '%{redirect_url}\n' http://artemis.localhost:8080/api/an
 With Docker Desktop, the proxy sees local requests as coming from the Docker network's gateway
 (e.g. `172.19.0.1`), not from `127.0.0.1`: keep that in mind when testing `allow` locally.
 
-## Changing versions (manual, until `update` exists)
+## Changing versions
 
-On a developer machine, with the candidate commits checked out and tested
-(`tests/run_in_docker.sh` in both add-ons, with `ARTEMIS_BUILD_IMAGE=certpl/artemis:<commit>`):
+The test server is updated with `./ops update`; the tested lock is then committed and pushed, and
+production runs exactly that lock with `./ops apply`. Servers never push.
+
+**Not yet:** the candidate is not tested before it is applied (requirements R4). `update` says so.
+Read the summary, especially the `env.example` diff, before confirming.
+
+### On the test server
 
 ```sh
-./ops pin              # writes cybercover.lock.json; keeps third-party digests unless --refresh
+./ops update                 # newest commits; --artemis/--extra/--incremental/--reports <commit> to choose
+```
+
+`update`:
+
+1. refuses while Artemis has pending tasks, and if the checkouts differ from the lock;
+2. fetches the four repositories. For Artemis it takes the newest commit of `main` that has a published
+   `certpl/artemis:<commit>` image (not every commit gets one), for the others the newest `main`;
+3. pulls the candidate image, builds the Artemis-modules-extra images from it in a separate compose
+   project, in worktrees under `.candidate/`, and tags them for the new lock. The running Artemis is
+   not touched. Third-party images keep their digests unless `--refresh`;
+4. prints the summary: commits old -> new with their log, changed images, Artemis' `env.example`
+   diff. Asks for confirmation (`--yes` to skip);
+5. checks the pending tasks again, saves the current lock as `cybercover.lock.previous.json`, writes
+   the new lock, checks out the new commits and runs `start` (including `status`).
+
+Every attempt is logged to `logs/update-<time>.log` (output, commands, Docker versions). Declining, or
+an error before the confirmation, changes nothing; the built images stay tagged for the next attempt.
+
+`./ops rollback` swaps `cybercover.lock.json` and `cybercover.lock.previous.json`, checks out the
+previous commits and starts them; their extra images are still tagged. A second rollback undoes the
+first.
+
+When the test server runs well:
+
+```sh
 git diff cybercover.lock.json
-./ops build-extra && ./ops start
+git commit -m "Lock: Artemis <short commit>" cybercover.lock.json && git push
 ```
 
-Commit and push the lock file. On the server:
+(The server needs no push access if you copy the lock file to a developer machine and commit there.)
+
+### On production
 
 ```sh
-./ops stop
-git pull               # in cybercover_ops
-./ops checkout && ./ops build-extra && ./ops start
+git pull                     # in cybercover_ops
+./ops apply                  # refuses while tasks are pending (--force to override)
 ```
 
-The previous lock file is in git history: to go back, check it out (`git checkout <old> --
-cybercover.lock.json`) and repeat `checkout`, `start`. The extra images of earlier locks stay tagged,
-so `build-extra` is not needed again for them.
+`apply` checks out the lock's commits, builds the extra images if this machine does not have them
+yet, and starts. To go back: `git checkout HEAD~1 -- cybercover.lock.json && ./ops apply`.
+
+### By hand
+
+`./ops pin` writes the lock from the current checkouts (e.g. after testing other commits on a
+developer machine); then `./ops build-extra` and `./ops start`.
 
 ## If something goes wrong
 
 - `start` or `status` reports a restarting container: `docker logs --tail=40 <container>`.
+- `status` reports that containers cannot reach the internet: Docker's NAT rule for the Artemis network is
+  missing (`sudo iptables -t nat -S POSTROUTING` shows no MASQUERADE for its subnet). Usually
+  `"iptables": false` in `/etc/docker/daemon.json`: remove it, then `./ops stop`,
+  `sudo systemctl restart docker`, `./ops start`. DNS inside containers works even then, so only a real
+  connection shows it. Modules that download data at start (drupal, joomla and moodle scanners clone
+  endoflife.date) then restart in a loop, and scans reach nothing.
+- An external command hangs: `ops` gives up after 120 s (queries) or an hour (clone, pull) and names it.
 - `autoarchiver` exits after every run (once per `AUTOARCHIVER_INTERVAL_SECONDS`, default an hour)
   and is restarted by Docker; `status` reports it only when it restarts more often than that.
 - The proxy does not get a certificate: `docker logs artemis-cybercover-proxy-1`; check the A record

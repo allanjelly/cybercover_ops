@@ -9,26 +9,27 @@ from typing import List, Optional
 
 from . import lock as lockmod
 from . import proxy as proxymod
-from .core import Checkout, Ops, addon
+from . import update as upd
+from .out import info, log_to, warn
+from . import out
+from .core import ARTEMIS_LATEST, OUTBOUND_SERVICE, Checkout, Ops, addon
 from .lock import CORE_REPOS, REPO_NAMES, Lock, Repo
 from .sh import OpsError, Runner
 
 OPS_DIR = Path(__file__).resolve().parent.parent
 LOCK_PATH = OPS_DIR / "cybercover.lock.json"
 LOCAL_CONF = OPS_DIR / "local.conf"  # per machine, never committed: see local.conf.example
+PREVIOUS_LOCK_PATH = OPS_DIR / "cybercover.lock.previous.json"  # per machine, for ./ops rollback
+CANDIDATE_DIR = OPS_DIR / ".candidate"  # worktrees of an update candidate, removed afterwards
+LOG_DIR = OPS_DIR / "logs"  # one file per update, rollback and apply
 DEFAULT_WAIT = 180
+PROGRESS_EVERY = 30  # seconds between messages while start waits
 
 
 def utcnow() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc)
 
 
-def info(msg: str) -> None:
-    print(msg)
-
-
-def warn(msg: str) -> None:
-    print(f"WARNING: {msg}", file=sys.stderr)
 
 
 # --- checkouts -----------------------------------------------------------------------------------
@@ -98,6 +99,22 @@ def cmd_pin(ops: Ops, current: Optional[Lock], args: argparse.Namespace) -> int:
         repos[name] = Repo(name, ops.remote_url(path), probe.head or "")
 
     draft = Lock(repos, "sha256:" + "0" * 64, {})
+    pin_artemis_image(ops, draft)
+    draft.images = pin_images(ops, draft, current, args.refresh)
+
+    lockmod.save(LOCK_PATH, draft)
+    info(f"Wrote {LOCK_PATH}:")
+    for name in REPO_NAMES:
+        info(f"  {name}: {repos[name].commit[:12]}")
+    info(f"  certpl/artemis: {draft.artemis_image_digest}")
+    for ref, d in sorted(draft.images.items()):
+        info(f"  {ref}: {d}")
+    info("Review and commit it; then run ./ops build-extra on each machine.")
+    return 0
+
+
+def pin_artemis_image(ops: Ops, draft: Lock) -> None:
+    """Pull certpl/artemis:<commit of the draft> and record its registry digest in the draft."""
     info(f"Pulling {draft.artemis_image}")
     ops.r.run(["docker", "pull", draft.artemis_image], capture=False)
     digest = ops.repo_digest(draft.artemis_image, "certpl/artemis")
@@ -105,33 +122,27 @@ def cmd_pin(ops: Ops, current: Optional[Lock], args: argparse.Namespace) -> int:
         raise OpsError(f"Could not determine the registry digest of {draft.artemis_image}")
     draft.artemis_image_digest = digest
 
+
+def pin_images(ops: Ops, draft: Lock, current: Optional[Lock], refresh: bool) -> dict:
+    """Digests of the third-party images of the draft's compose files: kept from the current lock
+    unless refresh, otherwise taken from the local image or pulled."""
     images = {}
     # All profiles: the proxy image must be pinned even if this machine does not run the proxy.
     for svc in ops.services(draft, all_profiles=True):
         if svc.kind != "image" or not svc.image or svc.image in images:
             continue
         repository = svc.image.rsplit(":", 1)[0] if ":" in svc.image.rsplit("/", 1)[-1] else svc.image
-        keep = current.images.get(svc.image) if current and not args.refresh else None
+        keep = current.images.get(svc.image) if current and not refresh else None
         if keep:
             images[svc.image] = keep
             continue
-        if args.refresh or ops.image_id(svc.image) is None:
+        if refresh or ops.image_id(svc.image) is None:
             ops.r.run(["docker", "pull", svc.image], capture=False)
         found = ops.repo_digest(svc.image, repository)
         if not found:
             raise OpsError(f"Could not determine the registry digest of {svc.image}")
         images[svc.image] = found
-    draft.images = images
-
-    lockmod.save(LOCK_PATH, draft)
-    info(f"Wrote {LOCK_PATH}:")
-    for name in REPO_NAMES:
-        info(f"  {name}: {repos[name].commit[:12]}")
-    info(f"  certpl/artemis: {digest}")
-    for ref, d in sorted(images.items()):
-        info(f"  {ref}: {d}")
-    info("Review and commit it; then run ./ops build-extra on each machine.")
-    return 0
+    return images
 
 
 # --- build-extra ---------------------------------------------------------------------------------
@@ -142,14 +153,20 @@ def cmd_build_extra(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
     problems = [c.describe() for c in ops.checkouts(lock) if c.repo.name in CORE_REPOS and not c.ok]
     if problems:
         raise OpsError("Checkouts differ from the lock (run ./ops checkout):\n  " + "\n  ".join(problems))
-    services = ops.services(lock)
+    build_extra_images(ops, lock, ops.services(lock), args.no_cache)
+    return 0
+
+
+def build_extra_images(ops: Ops, lock: Lock, services, no_cache: bool) -> None:
+    """Build the Artemis-modules-extra images of `ops`' checkout FROM the lock's Artemis image (tagged
+    `latest` by ensure_pinned_images), check that they are based on it and tag them for the lock."""
     ops.ensure_pinned_images(lock, services)
     build = [s.name for s in services if s.kind == "build"]
     if not build:
         info("No services to build")
-        return 0
+        return
     cmd = [*ops.compose(lock), "build"]
-    if args.no_cache:
+    if no_cache:
         cmd.append("--no-cache")
     ops.r.run([*cmd, *build], cwd=str(ops.dir), env=ops.compose_env(lock), capture=False, timeout=3600)
 
@@ -160,7 +177,6 @@ def cmd_build_extra(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
             raise OpsError(f"{built} was not built from the pinned Artemis image; not tagging it")
         ops.r.run(["docker", "tag", built, lock.extra_image(name)])
         info(f"{name} -> {lock.extra_image(name)}")
-    return 0
 
 
 # --- start / status ------------------------------------------------------------------------------
@@ -210,9 +226,22 @@ def cmd_start(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
         timeout=1800,
     )
     if args.wait:
-        info(f"Waiting {args.wait}s before checking for restarting containers ...")
-        time.sleep(args.wait)
+        wait(args.wait)
     return report_status(ops, lock, services, args.dev)
+
+
+def wait(seconds: int) -> None:
+    info(f"Waiting {seconds}s before checking for restarting containers (Ctrl+C skips to the check) ...")
+    left = seconds
+    try:
+        while left > 0:
+            step = min(PROGRESS_EVERY, left)
+            time.sleep(step)
+            left -= step
+            if left:
+                info(f"  {left}s left")
+    except KeyboardInterrupt:
+        info("  skipped")
 
 
 def describe_proxy(ops: Ops) -> str:
@@ -263,6 +292,19 @@ def report_status(ops: Ops, lock: Lock, services=None, dev: bool = False) -> int
         if c.service not in known:
             info(f"  {c.name}: not part of the current compose files ({c.status})   <-- problem")
             failures += 1
+    probe = by_service.get(OUTBOUND_SERVICE)
+    if probe is not None and probe.status == "running":
+        error = ops.check_outbound(probe.name)
+        if error:
+            failures += 1
+            info(
+                f"Network: containers cannot reach the internet (TLS to github.com from {probe.name}: {error})   <-- problem\n"
+                "  Scans and modules that download data fail. Check Docker's NAT: `sudo iptables -t nat -S POSTROUTING`"
+                " needs a MASQUERADE rule for the Artemis network; /etc/docker/daemon.json must not set"
+                ' "iptables": false.'
+            )
+        else:
+            info("Network: containers reach the internet (github.com:443)")
     ok = len(services) - sum(1 for s in services if s.name not in by_service)
     if failures:
         info(f"{failures} problem(s). Running containers: {sum(1 for c in containers if c.status == 'running')}.")
@@ -317,6 +359,178 @@ def cmd_stop(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
     return 0
 
 
+# --- update / rollback / apply -------------------------------------------------------------------
+
+
+def start_args(wait: int) -> argparse.Namespace:
+    return argparse.Namespace(dev=False, wait=wait)
+
+
+def log_path(kind: str) -> Path:
+    return LOG_DIR / f"{kind}-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}.log"
+
+
+def log_environment(ops: Ops) -> None:
+    engine = ops.r.run(["docker", "version", "-f", "{{.Server.Version}}"], check=False).stdout.strip()
+    compose = ops.r.run(["docker", "compose", "version", "--short"], check=False).stdout.strip()
+    info(f"Docker Engine {engine or '?'}, Docker Compose {compose or '?'}")
+
+
+def refuse_if_pending(ops: Ops, what: str) -> None:
+    pending = upd.pending_tasks(ops)
+    if pending is None:
+        info("Pending tasks: Artemis does not answer, so nothing is being scanned")
+    elif pending:
+        raise OpsError(f"{pending} Artemis tasks are pending; {what} only when no scan is running. Nothing was changed.")
+    else:
+        info("Pending tasks: 0")
+
+
+def confirm(question: str, yes: bool) -> bool:
+    if yes:
+        info(f"{question} yes (--yes)")
+        return True
+    if not sys.stdin.isatty():
+        raise OpsError("Confirmation needed: run it in a terminal or pass --yes")
+    answer = input(f"{question} [y/N] ").strip().lower()
+    out.record(f"{question} {answer!r}")
+    return answer in ("y", "yes", "t", "tak")
+
+
+def build_missing_extra_images(ops: Ops, lock: Lock, services, no_cache: bool = False) -> None:
+    build = [s.name for s in services if s.kind == "build"]
+    if no_cache or upd.missing_extra_images(ops, lock, build):
+        info(f"Building the Artemis-modules-extra images from {lock.artemis_image} ...")
+        build_extra_images(ops, lock, services, no_cache)
+    else:
+        info("Artemis-modules-extra images of this lock already exist")
+        ops.ensure_pinned_images(lock, services)
+
+
+def logged(kind: str, fn, *args) -> int:
+    path = log_path(kind)
+    with log_to(path):
+        info(f"Log: {path}")
+        try:
+            return fn(*args)
+        except OpsError as e:
+            out.record(f"ERROR: {e}")
+            raise
+
+
+def cmd_update(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
+    return logged("update", run_update, ops, current, args)
+
+
+def run_update(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
+    ops.check_host()
+    log_environment(ops)
+    problems = verify_checkouts(ops, current, dev=False)
+    if problems:
+        raise OpsError("The checkouts differ from the lock; run ./ops checkout first:\n  " + "\n  ".join(problems))
+    refuse_if_pending(ops, "update runs")
+
+    info("Fetching the four repositories ...")
+    for name in REPO_NAMES:
+        upd.fetch(ops, ops.repo_dir(current.repos[name]))
+    artemis_sha, skipped = upd.choose_artemis_commit(ops, ops.dir, args.artemis)
+    for sha in skipped:
+        info(f"Artemis {sha[:12]}: no published image, skipped")
+    explicit = {"Artemis-modules-extra": args.extra, "cybercover_incremental": args.incremental, "cybercover_reports": args.reports}
+    commits = {"Artemis": artemis_sha}
+    for name, rev in explicit.items():
+        commits[name] = upd.resolve(ops, ops.repo_dir(current.repos[name]), rev or upd.BRANCH)
+    if all(commits[n] == current.repos[n].commit for n in REPO_NAMES) and not args.refresh:
+        info("Already at the newest commits; nothing to do. (--refresh also pulls the third-party images again.)")
+        return 0
+
+    draft = Lock({n: Repo(n, current.repos[n].url, commits[n]) for n in REPO_NAMES}, current.artemis_image_digest, {})
+    pin_artemis_image(ops, draft)
+    cand = upd.create_candidate(ops, CANDIDATE_DIR, draft)
+    applied = False
+    try:
+        cops = upd.candidate_ops(ops, cand)
+        draft.images = pin_images(cops, draft, current, args.refresh)
+        services = cops.services(draft)
+        build_missing_extra_images(cops, draft, services, args.no_cache)
+        for svc in services:
+            if svc.kind == "build":  # the temporary compose names; the images keep their lock tags
+                ops.r.run(["docker", "rmi", cops.compose_image_name(svc.name)], check=False)
+
+        info("Tests (R4): not implemented yet. The candidate was NOT tested.")
+        info("")
+        for line in upd.summary(ops, current, draft):
+            info(line)
+        info("")
+        if not confirm("Apply this update?", args.yes):
+            info("Not applied; nothing was changed. The candidate's extra images stay tagged for a later attempt.")
+            return 1
+
+        refuse_if_pending(ops, "update runs")
+        lockmod.save(PREVIOUS_LOCK_PATH, current)
+        lockmod.save(LOCK_PATH, draft)
+        applied = True
+        info(f"Wrote {LOCK_PATH.name}; the previous lock is in {PREVIOUS_LOCK_PATH.name} (./ops rollback)")
+        cmd_checkout(ops, draft, argparse.Namespace(dev=False))
+        rc = cmd_start(ops, draft, start_args(args.wait))
+    finally:
+        upd.remove_candidate(ops, cand)
+        if not applied:
+            # The candidate build tagged its Artemis image `latest`; give the tag back to the running lock.
+            ops.ensure_image(current.artemis_image_by_digest, [ARTEMIS_LATEST])
+    if rc:
+        info("Post-update check failed. To go back: ./ops rollback")
+    info(
+        "Next: review `git diff cybercover.lock.json` in cybercover_ops, commit and push it. "
+        "Production then runs `git pull` there and `./ops apply`."
+    )
+    return rc
+
+
+def cmd_rollback(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
+    if not PREVIOUS_LOCK_PATH.exists():
+        raise OpsError(f"No {PREVIOUS_LOCK_PATH.name}: rollback restores the lock replaced by the last update or rollback")
+    return logged("rollback", run_rollback, ops, current, lockmod.load(PREVIOUS_LOCK_PATH), args)
+
+
+def run_rollback(ops: Ops, current: Lock, previous: Lock, args: argparse.Namespace) -> int:
+    ops.check_host()
+    log_environment(ops)
+    pending = upd.pending_tasks(ops)
+    if pending:
+        warn(f"{pending} Artemis tasks are pending; they continue after the restart, possibly with errors.")
+    info("Rolling back:")
+    for line in upd.summary(ops, current, previous):
+        info(line)
+    if not confirm("Roll back to this lock?", args.yes):
+        info("Not rolled back; nothing was changed.")
+        return 1
+    cmd_checkout(ops, previous, argparse.Namespace(dev=False))
+    lockmod.save(PREVIOUS_LOCK_PATH, current)  # swapped, so a second rollback undoes the first
+    lockmod.save(LOCK_PATH, previous)
+    build_missing_extra_images(ops, previous, ops.services(previous))
+    rc = cmd_start(ops, previous, start_args(args.wait))
+    info("The lock file is back at the previous version: commit and push that too if it was pushed before.")
+    return rc
+
+
+def cmd_apply(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
+    return logged("apply", run_apply, ops, lock, args)
+
+
+def run_apply(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
+    """Production: after `git pull` of this repository, run exactly the lock tested elsewhere."""
+    ops.check_host()
+    log_environment(ops)
+    if args.force:
+        info("--force: not checking for pending tasks")
+    else:
+        refuse_if_pending(ops, "apply runs")
+    cmd_checkout(ops, lock, argparse.Namespace(dev=False))
+    build_missing_extra_images(ops, lock, ops.services(lock))
+    return cmd_start(ops, lock, start_args(args.wait))
+
+
 # --- main ----------------------------------------------------------------------------------------
 
 
@@ -338,6 +552,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--wait", type=int, default=DEFAULT_WAIT, help=f"seconds before the restart check (default {DEFAULT_WAIT})")
     s = sub.add_parser("status", help="compare checkouts and running containers with the lock")
     s.add_argument("--dev", action="store_true", help="developer machine: add-on checkouts may differ")
+    s = sub.add_parser("update", help="move the lock to the newest commits (or the given ones) and apply it")
+    s.add_argument("--artemis", help="Artemis commit instead of the newest one with a published image")
+    s.add_argument("--extra", help="Artemis-modules-extra commit instead of the newest on main")
+    s.add_argument("--incremental", help="cybercover_incremental commit instead of the newest on main")
+    s.add_argument("--reports", help="cybercover_reports commit instead of the newest on main")
+    s.add_argument("--refresh", action="store_true", help="also pull the third-party images again")
+    s.add_argument("--no-cache", action="store_true", help="build the extra images without the Docker build cache")
+    s.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    s.add_argument("--wait", type=int, default=DEFAULT_WAIT, help=f"seconds before the restart check (default {DEFAULT_WAIT})")
+    s = sub.add_parser("rollback", help="go back to the lock replaced by the last update (or rollback)")
+    s.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    s.add_argument("--wait", type=int, default=DEFAULT_WAIT, help=f"seconds before the restart check (default {DEFAULT_WAIT})")
+    s = sub.add_parser("apply", help="production: check out the lock, build missing extra images and start")
+    s.add_argument("--force", action="store_true", help="apply even if tasks are pending")
+    s.add_argument("--wait", type=int, default=DEFAULT_WAIT, help=f"seconds before the restart check (default {DEFAULT_WAIT})")
     s = sub.add_parser("stop", help="stop and remove all containers (volumes are kept)")
     s.add_argument("--emergency", action="store_true", help="disable restart loops and kill containers first")
     return p
@@ -358,6 +587,9 @@ def main(argv: Optional[List[str]] = None, runner: Optional[Runner] = None) -> i
             "start": cmd_start,
             "status": cmd_status,
             "stop": cmd_stop,
+            "update": cmd_update,
+            "rollback": cmd_rollback,
+            "apply": cmd_apply,
         }[args.command]
         return handler(ops, lock, args)
     except OpsError as e:

@@ -7,3 +7,7 @@ __pycache__/
 # Per-machine configuration, never committed (domain, allowlist, e-mail).
 local.conf
 .generated/
+# Per machine: rollback lock, update candidate worktrees, logs.
+cybercover.lock.previous.json
+.candidate/
+logs/
