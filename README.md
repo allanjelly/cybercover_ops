@@ -169,9 +169,10 @@ Run it when no scan is running.
    ./ops update --cybercover-only
    ```
 
-   The same process as in A2, faster (Artemis is not downloaded again). "Already at the newest commits;
-   nothing to do" means the add-ons have not changed; a change of the tools alone needs no `update`:
-   `./ops start` runs them.
+   The same process as in A2, faster (Artemis is not downloaded again). If the add-ons did not change but
+   the tools did, `update` tests the current versions again with the new tools: every change is tested,
+   the tools' too. "Already at the newest commits, tested with these tools; nothing to do" means there
+   is nothing new to test or approve.
 
    For a **bug fix the developers published separately** (not yet in the normal release line), they
    tell you its name, e.g.: `./ops update --cybercover-only --incremental origin/fix-port-scan`.
@@ -186,8 +187,11 @@ When the test server runs well with the new versions:
 ```
 
 The tools check that the server runs exactly its versions, that they were tested by `update` on this
-server, and that the tools are the newest; then they publish the test server's versions and tools as
-the new **approved state**. Production installs it with `./ops apply`.
+server **with the current tools**, and that the tools are the newest; then they publish the test
+server's versions and tools as the new **approved state**. Production installs it with `./ops apply`.
+
+The order is always the same, whatever changed (Artemis, the add-ons or the tools): `git pull`,
+`./ops update`, check a scan, `./ops approve`. `approve` refuses anything else.
 
 ### A5. Installing the approved state on production
 
@@ -339,8 +343,8 @@ Artemis `2fee327d` (removed nuclei workflows); then the order of the upgrades do
 ### D6. Changing the tools
 
 Develop on a branch, run `python3 -m unittest discover -s tests`, try the change on the laptop, merge
-into `main`. The test server gets it with `git pull` and uses it for its next `update` or `start`;
-production gets it with the next approval.
+into `main`. On the test server, `git pull` and `./ops update` (A3): the versions are then tested
+again with the new tools, which `approve` requires. Production gets the tools with the next approval.
 
 ## Troubleshooting
 
@@ -375,7 +379,7 @@ prints every command it runs. Every `update`, `rollback`, `approve` and `apply` 
 | `stop` | all | `compose down --remove-orphans` with all profiles, then removes leftover project containers; never `-v`. `--emergency`: `docker update --restart=no` and `docker kill` first. |
 | `update` | test, laptop | See below. `--artemis-only`, `--cybercover-only`, `--artemis/--extra/--incremental/--reports <commit or branch>`, `--refresh` (re-pull third-party images), `--no-cache`, `--skip-tests` (laptop: an untested Artemis to work with; test: exceptional, the result cannot be approved), `--yes`, `--wait`. |
 | `rollback` | test, laptop | Swaps `cybercover.lock.json` with `cybercover.lock.previous.json`, checks out, starts. |
-| `approve` | test | Requires: the lock has a passing test record from `update` on this machine, matching its versions; HEAD equals `origin/main`; no other changed tracked file; `status` passes. Commits the lock (an empty commit if unchanged, e.g. approving tools alone) with a message starting `Approved:`, pushes it to `main` and `approved`. `--yes`. |
+| `approve` | test | Requires: the lock has a passing test record from `update` on this machine, matching its versions and the current tools (a fingerprint of `ops`, `opslib/`, `compose/`); HEAD equals `origin/main`; no other changed tracked file; `status` passes. Commits the lock (an empty commit if unchanged, e.g. approving tools alone) with a message starting `Approved:`, pushes it to `main` and `approved`. `--yes`. |
 | `apply` | production, test; laptop with `--dev` | Production: fast-forwards to `origin/approved` and continues with the downloaded tools; refuses an approved commit without a test record; pending-task check (`--force`); configuration checks (R4.5) and extra-image builds in temporary worktrees; then checkout, restart of changed add-ons, `start`. `--previous`: the approved commit before the current one. `--dev`: from `main`, Artemis and the images only, no pending-task check. |
 | `prune` | all | Removes `certpl/artemis:<commit>` and `cybercover-extra/*` images of none of: the current lock, `cybercover.lock.previous.json`, the newest earlier lock in this repository's history with other images. `--yes`. |
 | `pin` | laptop | Writes the lock from the current checkouts (local experiments only; never committed). |

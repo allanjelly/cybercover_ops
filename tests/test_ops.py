@@ -588,10 +588,28 @@ class UpdateCommandTest(unittest.TestCase):
         cli.upd.run_addon_tests.assert_called_once()
         self.assertTrue(lockmod.load(cli.LOCK_PATH).tested())
 
-    def test_already_newest(self):
+    def _record_current(self, tools):
+        self.current.test_record = {"machine": "m", "date": "d", "result": "passed",
+                                    "versions": self.current.versions(), "tools": tools}
+
+    def test_changed_tools_are_tested_again(self):
         from unittest import mock
 
-        self.current.test_record = {"machine": "m", "date": "d", "result": "passed", "versions": self.current.versions()}
+        self._record_current("older tools")
+        with mock.patch.object(cli.upd, "choose_artemis_commit", return_value=(A, [])), mock.patch.object(
+            cli.upd, "resolve", side_effect=lambda ops, path, rev: {"Artemis-modules-extra": E, "cybercover_incremental": I, "cybercover_reports": R}[path.name]
+        ):
+            rc, out = quiet(cli.cmd_update, FakeOps(), self.current, self.args())
+        self.assertEqual(rc, 0)
+        self.assertIn("the tools changed since their test", out)
+        cli.upd.run_addon_tests.assert_called_once()
+        self.assertNotEqual(lockmod.load(cli.LOCK_PATH).test_record["tools"], "older tools")
+
+    def test_already_newest(self):
+        from unittest import mock
+        from opslib import approval as appr
+
+        self._record_current(appr.tools_fingerprint(FakeOps(), cli.OPS_DIR))
 
         with mock.patch.object(cli.upd, "choose_artemis_commit", return_value=(A, [])), mock.patch.object(
             cli.upd, "resolve", side_effect=lambda ops, path, rev: {"Artemis-modules-extra": E, "cybercover_incremental": I, "cybercover_reports": R}[path.name]
@@ -1070,6 +1088,9 @@ class ApprovalFlowTest(unittest.TestCase):
         _git(self.test, "add", "cybercover.lock.json")
         _git(self.test, "commit", "--quiet", "-m", "tools")
         _git(self.test, "push", "--quiet", "origin", "HEAD:main")
+        from opslib import approval as appr
+
+        self.lock.test_record["tools"] = appr.tools_fingerprint(self.ops(), self.test)
         self.patches = [
             mock.patch.object(cli, "LOG_DIR", root / "logs"),
             mock.patch.object(cli, "report_status", return_value=0),
@@ -1117,6 +1138,26 @@ class ApprovalFlowTest(unittest.TestCase):
         rc, out = self.approve(self.lock)
         self.assertEqual(rc, 1)
         self.assertIn("not the newest published", out)
+
+    def test_approve_refuses_a_state_tested_with_other_tools(self):
+        # 2026-11-30: new tools were pulled after the update; approving would have vouched for an untested
+        # tool change
+        (self.test / "opslib").mkdir()
+        (self.test / "opslib" / "cli.py").write_text("changed")
+        _git(self.test, "add", "opslib/cli.py")
+        _git(self.test, "commit", "--quiet", "-m", "tool change")
+        _git(self.test, "push", "--quiet", "origin", "HEAD:main")
+        rc, out = self.approve(self.lock)
+        self.assertEqual(rc, 1)
+        self.assertIn("the tools changed since the version set was tested", out)
+
+    def test_documentation_is_not_a_tool_change(self):
+        (self.test / "README.md").write_text("docs")
+        _git(self.test, "add", "README.md")
+        _git(self.test, "commit", "--quiet", "-m", "docs")
+        _git(self.test, "push", "--quiet", "origin", "HEAD:main")
+        rc, out = self.approve(self.lock)
+        self.assertEqual(rc, 0, out)
 
     def test_production_follows_approved_and_goes_back(self):
         from unittest import mock

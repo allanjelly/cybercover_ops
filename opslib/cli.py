@@ -563,13 +563,17 @@ def run_update(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
     for name, rev in explicit.items():
         if name not in keep:
             commits[name] = upd.resolve(ops, ops.repo_dir(current.repos[name]), rev or upd.BRANCH)
+    tools = appr.tools_fingerprint(ops, OPS_DIR)
     if all(commits[n] == current.repos[n].commit for n in REPO_NAMES) and not args.refresh:
-        if current.tested():
-            info("Already at the newest commits; nothing to do. (--refresh also pulls the third-party images again.)")
+        if current.tested() and (current.test_record or {}).get("tools") == tools:
+            info("Already at the newest commits, tested with these tools; nothing to do. "
+                 "(--refresh also pulls the third-party images again.)")
             return 0
-        # E.g. the first update after the introduction of test records: test the current versions, so
-        # that they can be approved.
-        info("Already at the newest commits, but they have no test record here: testing them.")
+        # Every change is tested before an approval, a change of the tools too.
+        if current.tested():
+            info("Already at the newest commits, but the tools changed since their test: testing them again.")
+        else:
+            info("Already at the newest commits, but they have no test record here: testing them.")
 
     draft = Lock({n: Repo(n, current.repos[n].url, commits[n]) for n in REPO_NAMES}, current.artemis_image_digest, {})
     cand = upd.create_candidate(ops, CANDIDATE_DIR, draft)
@@ -601,6 +605,7 @@ def run_update(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
                 "date": utcnow().strftime("%Y-%m-%d %H:%M UTC"),
                 "result": "passed",
                 "versions": draft.versions(),
+                "tools": tools,
             }
         info("")
         for line in upd.summary(ops, current, draft):
@@ -815,6 +820,8 @@ def run_approve(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
         )
     elif (lock.test_record or {}).get("machine") != socket.gethostname():
         problems.append(f"the version set was tested on {lock.test_record.get('machine')}, not on this server")
+    elif (lock.test_record or {}).get("tools") != appr.tools_fingerprint(ops, repo):
+        problems.append("the tools changed since the version set was tested: run ./ops update first (it tests again)")
     other = [f for f in appr.changed_files(ops, repo) if f != LOCK_PATH.name]
     if other:
         problems.append("other files of cybercover_ops were changed here: " + ", ".join(other))

@@ -5,6 +5,7 @@ Every approval is one commit whose message starts with APPROVED_PREFIX, so the a
 told apart from ordinary tool commits in the history of `approved`."""
 
 import datetime
+import hashlib
 import socket
 from pathlib import Path
 from typing import List, Optional
@@ -31,6 +32,17 @@ def rev(ops: Ops, repo: Path, ref: str) -> Optional[str]:
     if res.returncode != 0:
         return None
     return res.stdout.strip() or None
+
+
+# The program files of the tools. A change in them must be tested by `update` before an approval;
+# documentation and the version set are not part of it (an approval commit is not a tool change).
+TOOL_PATHS = ("ops", "opslib", "compose")
+
+
+def tools_fingerprint(ops: Ops, repo: Path) -> str:
+    """A fingerprint of the committed tool files (their git object ids)."""
+    out = git(ops, repo, "ls-tree", "-r", "HEAD", "--", *TOOL_PATHS).stdout
+    return hashlib.sha256(out.encode()).hexdigest()[:16]
 
 
 def changed_files(ops: Ops, repo: Path) -> List[str]:
