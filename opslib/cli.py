@@ -2,6 +2,7 @@
 
 import argparse
 import datetime
+import re
 import sys
 import time
 from pathlib import Path
@@ -495,13 +496,21 @@ def run_update(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
     info("Fetching the four repositories ...")
     for name in REPO_NAMES:
         upd.fetch(ops, ops.repo_dir(current.repos[name]))
-    artemis_sha, skipped = upd.choose_artemis_commit(ops, ops.dir, args.artemis)
-    for sha in skipped:
-        info(f"Artemis {sha[:12]}: no published image, skipped")
+    # --artemis-only keeps the Cybercover add-ons at the lock; --cybercover-only keeps Artemis and
+    # Artemis-modules-extra at the lock.
+    keep = set(CORE_REPOS) if args.cybercover_only else set(ADDON_REPOS) if args.artemis_only else set()
+    for name in keep:
+        info(f"{name}: kept at {current.repos[name].commit[:12]}")
+    commits = {name: current.repos[name].commit for name in keep}
+    if "Artemis" not in keep:
+        artemis_sha, skipped = upd.choose_artemis_commit(ops, ops.dir, args.artemis)
+        for sha in skipped:
+            info(f"Artemis {sha[:12]}: no published image, skipped")
+        commits["Artemis"] = artemis_sha
     explicit = {"Artemis-modules-extra": args.extra, "cybercover_incremental": args.incremental, "cybercover_reports": args.reports}
-    commits = {"Artemis": artemis_sha}
     for name, rev in explicit.items():
-        commits[name] = upd.resolve(ops, ops.repo_dir(current.repos[name]), rev or upd.BRANCH)
+        if name not in keep:
+            commits[name] = upd.resolve(ops, ops.repo_dir(current.repos[name]), rev or upd.BRANCH)
     if all(commits[n] == current.repos[n].commit for n in REPO_NAMES) and not args.refresh:
         info("Already at the newest commits; nothing to do. (--refresh also pulls the third-party images again.)")
         return 0
@@ -603,6 +612,19 @@ def cmd_apply(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
     return logged("apply", run_apply, ops, lock, args)
 
 
+def lock_config_problems(ops: Ops, lock: Lock) -> List[str]:
+    """The configuration checks (R4.5) of this machine's .env against the lock's commits, in temporary
+    worktrees, before anything is switched."""
+    for name in REPO_NAMES:
+        ops.ensure_commit(lock.repos[name])
+    cand = upd.create_candidate(ops, CANDIDATE_DIR, lock)
+    try:
+        cops = upd.candidate_ops(ops, cand)
+        return checks.candidate_config_problems(ops, cand.artemis, cops.services(lock))
+    finally:
+        upd.remove_candidate(ops, cand)
+
+
 def run_apply(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
     """Production: after `git pull` of this repository, run exactly the lock tested elsewhere."""
     ops.check_host()
@@ -611,9 +633,89 @@ def run_apply(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
         info("--force: not checking for pending tasks")
     else:
         refuse_if_pending(ops, "apply runs")
+    # This machine's .env may differ from the test server's, where update checked it.
+    problems = lock_config_problems(ops, lock)
+    if problems:
+        info("Configuration checks failed (this machine's .env against the lock):")
+        for problem in problems:
+            info(f"  {problem}")
+        info("Nothing was changed. Fix .env and run ./ops apply again.")
+        return 1
+    info("Configuration checks: passed")
     check_out_and_restart_addons(ops, lock)
     build_missing_extra_images(ops, lock, ops.services(lock))
     return cmd_start(ops, lock, start_args(args.wait))
+
+
+# --- prune ---------------------------------------------------------------------------------------
+
+
+def prunable_images(refs: List[str], keep_locks: List[Lock]) -> List[str]:
+    """Images of our own namespaces that belong to neither kept lock: certpl/artemis:<commit> and the
+    locally built cybercover-extra/<service>:<tag>. Everything else on the machine is left alone."""
+    keep_commits = {lock.repos["Artemis"].commit for lock in keep_locks}
+    keep_tags = {lock.extra_tag for lock in keep_locks}
+    result = []
+    for ref in refs:
+        repository, _, tag = ref.rpartition(":")
+        if repository == "certpl/artemis" and re.fullmatch(r"[0-9a-f]{40}", tag) and tag not in keep_commits:
+            result.append(ref)
+        elif repository.startswith("cybercover-extra/") and tag not in keep_tags:
+            result.append(ref)
+    return sorted(result)
+
+
+def previous_approved_lock(ops: Ops, lock: Lock) -> Optional[Lock]:
+    """The newest lock in this repository's history with other images than `lock` (another Artemis or
+    Artemis-modules-extra): what going back to an earlier approved version set would run. Production
+    has no cybercover.lock.previous.json (apply does not write one)."""
+    git = ["git", "-C", str(OPS_DIR)]
+    commits = ops.r.run([*git, "log", "--format=%H", "-n", "30", "--", LOCK_PATH.name], check=False).stdout.split()
+    for commit in commits:
+        res = ops.r.run([*git, "show", f"{commit}:{LOCK_PATH.name}"], check=False)
+        if res.returncode:
+            continue
+        try:
+            older = lockmod.parse(res.stdout)
+        except Exception:  # noqa: BLE001 - an old lock format or a broken commit: look further back
+            continue
+        if older.extra_tag != lock.extra_tag:
+            return older
+    return None
+
+
+def cmd_prune(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
+    keep = [lock]
+    info(f"Keeping the current version set (Artemis {lock.artemis_commit[:12]})")
+    if PREVIOUS_LOCK_PATH.exists():
+        previous = lockmod.load(PREVIOUS_LOCK_PATH)
+        keep.append(previous)
+        info(f"Keeping the version set before the last update or rollback (Artemis {previous.artemis_commit[:12]})")
+    approved = previous_approved_lock(ops, lock)
+    if approved is not None:
+        keep.append(approved)
+        info(f"Keeping the previous approved Artemis version (Artemis {approved.artemis_commit[:12]})")
+    refs = ops.r.run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"]).stdout.split()
+    prunable = prunable_images(refs, keep)
+    if not prunable:
+        info("Nothing to remove.")
+        return 0
+    info("Images to remove:")
+    for ref in prunable:
+        info(f"  {ref}")
+    if not confirm(f"Remove these {len(prunable)} images?", args.yes):
+        info("Nothing was removed.")
+        return 1
+    failed = []
+    for ref in prunable:
+        res = ops.r.run(["docker", "rmi", ref], check=False, timeout=300)
+        if res.returncode:
+            failed.append(f"{ref}: {(res.stderr or res.stdout).strip().splitlines()[-1] if (res.stderr or res.stdout).strip() else 'failed'}")
+    removed = len(prunable) - len(failed)
+    info(f"Removed {removed} of {len(prunable)} images.")
+    for line in failed:
+        warn(f"not removed: {line}")
+    return 0 if not failed else 1
 
 
 # --- main ----------------------------------------------------------------------------------------
@@ -638,6 +740,9 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("status", help="compare checkouts and running containers with the lock")
     s.add_argument("--dev", action="store_true", help="developer machine: add-on checkouts may differ")
     s = sub.add_parser("update", help="move the lock to the newest commits (or the given ones) and apply it")
+    only = s.add_mutually_exclusive_group()
+    only.add_argument("--artemis-only", action="store_true", help="upgrade Artemis and Artemis-modules-extra; keep the Cybercover add-ons")
+    only.add_argument("--cybercover-only", action="store_true", help="upgrade cybercover_incremental and cybercover_reports; keep Artemis")
     s.add_argument("--artemis", help="Artemis commit instead of the newest one with a published image")
     s.add_argument("--extra", help="Artemis-modules-extra commit instead of the newest on main")
     s.add_argument("--incremental", help="cybercover_incremental commit instead of the newest on main")
@@ -653,6 +758,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("apply", help="production: check out the lock, build missing extra images and start")
     s.add_argument("--force", action="store_true", help="apply even if tasks are pending")
     s.add_argument("--wait", type=int, default=DEFAULT_WAIT, help=f"seconds before the restart check (default {DEFAULT_WAIT})")
+    s = sub.add_parser("prune", help="remove images of older locks (keeps the current and the previous one)")
+    s.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     s = sub.add_parser("stop", help="stop and remove all containers (volumes are kept)")
     s.add_argument("--emergency", action="store_true", help="disable restart loops and kill containers first")
     return p
@@ -676,6 +783,7 @@ def main(argv: Optional[List[str]] = None, runner: Optional[Runner] = None) -> i
             "update": cmd_update,
             "rollback": cmd_rollback,
             "apply": cmd_apply,
+            "prune": cmd_prune,
         }[args.command]
         return handler(ops, lock, args)
     except OpsError as e:

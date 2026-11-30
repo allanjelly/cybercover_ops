@@ -199,7 +199,7 @@ WATCHED_ARTEMIS_PATHS = [
 def run_addon_tests(ops: Ops, cand: Candidate, image: str) -> List[str]:
     """Both add-ons' suites (tests/run_in_docker.sh, throwaway containers) on the candidate's code and image."""
     failures = []
-    for name in ADDON_REPOS:
+    for name in [n for n in REPO_NAMES if n in ADDON_REPOS]:  # a fixed order: incremental, then reports
         script = cand.path(name) / "tests" / "run_in_docker.sh"
         if not script.exists():
             failures.append(f"{name}: no tests/run_in_docker.sh in the candidate")

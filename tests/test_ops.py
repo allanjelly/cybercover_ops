@@ -479,7 +479,7 @@ class UpdateCommandTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
 
     def args(self, **kw):
-        defaults = dict(artemis=None, extra=None, incremental=None, reports=None, refresh=False, no_cache=False, yes=True, wait=0, skip_tests=False)
+        defaults = dict(artemis=None, extra=None, incremental=None, reports=None, refresh=False, no_cache=False, yes=True, wait=0, skip_tests=False, artemis_only=False, cybercover_only=False)
         defaults.update(kw)
         return argparse.Namespace(**defaults)
 
@@ -542,6 +542,23 @@ class UpdateCommandTest(unittest.TestCase):
         cli.build_missing_extra_images.assert_not_called()
         cli.upd.run_addon_tests.assert_not_called()
         self.assert_nothing_changed(ops)
+
+    def test_cybercover_only_keeps_artemis(self):
+        rc, _ = quiet(cli.cmd_update, FakeOps(), self.current, self.args(cybercover_only=True))
+        self.assertEqual(rc, 0)
+        new = lockmod.load(cli.LOCK_PATH)
+        self.assertEqual(new.repos["Artemis"].commit, A)
+        self.assertEqual(new.repos["Artemis-modules-extra"].commit, E)
+        self.assertEqual(new.repos["cybercover_reports"].commit, "c" * 40)
+        cli.upd.choose_artemis_commit.assert_not_called()
+
+    def test_artemis_only_keeps_the_addons(self):
+        rc, _ = quiet(cli.cmd_update, FakeOps(), self.current, self.args(artemis_only=True))
+        self.assertEqual(rc, 0)
+        new = lockmod.load(cli.LOCK_PATH)
+        self.assertEqual(new.repos["Artemis"].commit, "b" * 40)
+        self.assertEqual(new.repos["cybercover_incremental"].commit, I)
+        self.assertEqual(new.repos["cybercover_reports"].commit, R)
 
     def test_skip_tests(self):
         rc, _ = quiet(cli.cmd_update, FakeOps(), self.current, self.args(skip_tests=True))
@@ -793,6 +810,98 @@ class AddonRestartTest(unittest.TestCase):
         ops = self.ops([Container("artemis-cybercover-reports-1", "cybercover-reports", "id", "running", 0, False)])
         quiet(cli.check_out_and_restart_addons, ops, make_lock())
         self.assertFalse(any(c[:2] == ["docker", "restart"] for c in ops.r.calls))
+
+
+class PruneTest(unittest.TestCase):
+    def locks(self):
+        current = make_lock()
+        previous = lockmod.parse(current.to_json())
+        previous.repos["Artemis"] = Repo("Artemis", "u", "b" * 40)
+        return current, previous
+
+    def test_only_our_namespaces_and_not_the_kept_locks(self):
+        current, previous = self.locks()
+        old = "c" * 40
+        refs = [
+            f"certpl/artemis:{A}", f"certpl/artemis:{'b' * 40}", f"certpl/artemis:{old}", "certpl/artemis:latest",
+            f"cybercover-extra/karton-sqlmap:{current.extra_tag}", f"cybercover-extra/karton-sqlmap:{previous.extra_tag}",
+            "cybercover-extra/karton-sqlmap:a000000000000-e000000000000",
+            "artemis-karton-sqlmap:latest", "grafana/grafana:latest", "postgres:16", "certpl/karton-dashboard:latest",
+        ]
+        self.assertEqual(
+            cli.prunable_images(refs, [current, previous]),
+            ["certpl/artemis:" + old, "cybercover-extra/karton-sqlmap:a000000000000-e000000000000"],
+        )
+        self.assertIn(f"certpl/artemis:{'b' * 40}", cli.prunable_images(refs, [current]))
+
+    def test_previous_approved_lock_from_history(self):
+        from unittest import mock
+
+        current, previous = self.locks()
+        same_images = lockmod.parse(current.to_json())
+        same_images.repos["cybercover_reports"] = Repo("cybercover_reports", "u", "d" * 40)
+        history = {"c1": same_images.to_json(), "c2": previous.to_json()}
+        ops = FakeOps()
+        ops.r = FakeRunner({
+            ("git", "-C", str(cli.OPS_DIR), "log"): ok("c1\nc2\n"),
+            ("git", "-C", str(cli.OPS_DIR), "show", f"c1:{cli.LOCK_PATH.name}"): ok(history["c1"]),
+            ("git", "-C", str(cli.OPS_DIR), "show", f"c2:{cli.LOCK_PATH.name}"): ok(history["c2"]),
+        })
+        found = cli.previous_approved_lock(ops, current)
+        self.assertEqual(found.repos["Artemis"].commit, "b" * 40)  # c1 has the same images: skipped
+
+    def test_prune_removes_after_confirmation(self):
+        from unittest import mock
+
+        current, _ = self.locks()
+        old = "c" * 40
+        ops = FakeOps()
+        ops.r = FakeRunner({("docker", "images"): ok(f"certpl/artemis:{A}\ncertpl/artemis:{old}\npostgres:16\n")})
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(cli, "PREVIOUS_LOCK_PATH", Path(d) / "none.json"):
+            rc, out = quiet(cli.cmd_prune, ops, current, argparse.Namespace(yes=True))
+        self.assertEqual(rc, 0)
+        self.assertIn(["docker", "rmi", f"certpl/artemis:{old}"], ops.r.calls)
+        self.assertFalse(any(c[:2] == ["docker", "rmi"] and c[2] != f"certpl/artemis:{old}" for c in ops.r.calls))
+        self.assertIn("Removed 1 of 1", out)
+
+    def test_nothing_to_prune(self):
+        from unittest import mock
+
+        ops = FakeOps()
+        ops.r = FakeRunner({("docker", "images"): ok(f"certpl/artemis:{A}\n")})
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(cli, "PREVIOUS_LOCK_PATH", Path(d) / "none.json"):
+            rc, out = quiet(cli.cmd_prune, ops, make_lock(), argparse.Namespace(yes=True))
+        self.assertEqual(rc, 0)
+        self.assertIn("Nothing to remove", out)
+
+
+class ApplyTest(unittest.TestCase):
+    def run_apply(self, problems):
+        from unittest import mock
+
+        ops = FakeOps()
+        ops.checkouts = lambda l: [Checkout(l.repos[n], True, "f" * 40, "") for n in REPO_NAMES]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(cli, "LOG_DIR", Path(d)), \
+                mock.patch.object(cli.upd, "pending_tasks", return_value=0), \
+                mock.patch.object(cli, "lock_config_problems", return_value=problems), \
+                mock.patch.object(cli, "build_missing_extra_images"), \
+                mock.patch.object(cli, "cmd_start", return_value=0) as start:
+            rc, out = quiet(cli.cmd_apply, ops, make_lock(), argparse.Namespace(force=False, wait=0))
+        return rc, out, ops, start
+
+    def test_config_problem_changes_nothing(self):
+        rc, out, ops, start = self.run_apply(["MODULES_DISABLED_BY_DEFAULT lacks humble"])
+        self.assertEqual(rc, 1)
+        self.assertIn("lacks humble", out)
+        self.assertFalse(any(c[0] == "check_out" for c in ops.r.calls))
+        start.assert_not_called()
+
+    def test_config_ok_applies(self):
+        rc, out, ops, start = self.run_apply([])
+        self.assertEqual(rc, 0)
+        self.assertIn("Configuration checks: passed", out)
+        self.assertIn(["check_out", "Artemis"], ops.r.calls)
+        start.assert_called_once()
 
 
 class StopTest(unittest.TestCase):

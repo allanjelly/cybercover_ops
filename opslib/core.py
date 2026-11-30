@@ -134,12 +134,16 @@ class Ops:
     def clone(self, repo: Repo) -> None:
         self.r.run(["git", "clone", repo.url, str(self.repo_dir(repo))], capture=False)
 
-    def check_out(self, repo: Repo) -> None:
+    def ensure_commit(self, repo: Repo) -> None:
+        """Fetch if the commit is not in the local repository yet (e.g. a lock from `git pull`)."""
         path = str(self.repo_dir(repo))
         have = self.r.run(["git", "-C", path, "cat-file", "-e", f"{repo.commit}^{{commit}}"], check=False)
         if have.returncode != 0:
             self.r.run(["git", "-C", path, "fetch", "origin"], capture=False)
-        self.r.run(["git", "-C", path, "checkout", "--quiet", "--detach", repo.commit])
+
+    def check_out(self, repo: Repo) -> None:
+        self.ensure_commit(repo)
+        self.r.run(["git", "-C", str(self.repo_dir(repo)), "checkout", "--quiet", "--detach", repo.commit])
 
     def remote_url(self, path: Path) -> str:
         return self.r.run(["git", "-C", str(path), "remote", "get-url", "origin"]).stdout.strip()
