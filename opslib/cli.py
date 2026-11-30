@@ -2,7 +2,9 @@
 
 import argparse
 import datetime
+import os
 import re
+import socket
 import sys
 import time
 from pathlib import Path
@@ -11,6 +13,8 @@ from typing import List, Optional
 from . import lock as lockmod
 from . import proxy as proxymod
 from . import checks
+from . import approval as appr
+from . import machine
 from . import update as upd
 from .out import info, log_to, warn
 from . import out
@@ -23,7 +27,8 @@ LOCK_PATH = OPS_DIR / "cybercover.lock.json"
 LOCAL_CONF = OPS_DIR / "local.conf"  # per machine, never committed: see local.conf.example
 PREVIOUS_LOCK_PATH = OPS_DIR / "cybercover.lock.previous.json"  # per machine, for ./ops rollback
 CANDIDATE_DIR = OPS_DIR / ".candidate"  # worktrees of an update candidate, removed afterwards
-LOG_DIR = OPS_DIR / "logs"  # one file per update, rollback and apply
+LOG_DIR = OPS_DIR / "logs"  # one file per update, rollback, approve and apply
+CONTINUED_ENV = "CYBERCOVER_OPS_CONTINUED"  # set when production apply continues with downloaded tools
 DEFAULT_WAIT = 180
 PROGRESS_EVERY = 30  # seconds between messages while start waits
 # Restarts within this time after a container was created count as start-up restarts (e.g. a module
@@ -277,6 +282,7 @@ def describe_proxy(ops: Ops) -> str:
 def report_status(ops: Ops, lock: Lock, services=None, dev: bool = False) -> int:
     services = services if services is not None else ops.services(lock)
     failures = 0
+    info(f"Machine: {ops.role}")
     info(f"Proxy: {describe_proxy(ops)}")
 
     info("Checkouts:")
@@ -512,8 +518,12 @@ def run_update(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
         if name not in keep:
             commits[name] = upd.resolve(ops, ops.repo_dir(current.repos[name]), rev or upd.BRANCH)
     if all(commits[n] == current.repos[n].commit for n in REPO_NAMES) and not args.refresh:
-        info("Already at the newest commits; nothing to do. (--refresh also pulls the third-party images again.)")
-        return 0
+        if current.tested():
+            info("Already at the newest commits; nothing to do. (--refresh also pulls the third-party images again.)")
+            return 0
+        # E.g. the first update after the introduction of test records: test the current versions, so
+        # that they can be approved.
+        info("Already at the newest commits, but they have no test record here: testing them.")
 
     draft = Lock({n: Repo(n, current.repos[n].url, commits[n]) for n in REPO_NAMES}, current.artemis_image_digest, {})
     cand = upd.create_candidate(ops, CANDIDATE_DIR, draft)
@@ -540,6 +550,12 @@ def run_update(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
             if failures:
                 return candidate_failed(ops, current, draft, "Tests failed:", failures)
             info("Tests: both add-ons passed on the candidate")
+            draft.test_record = {
+                "machine": socket.gethostname(),
+                "date": utcnow().strftime("%Y-%m-%d %H:%M UTC"),
+                "result": "passed",
+                "versions": draft.versions(),
+            }
         info("")
         for line in upd.summary(ops, current, draft):
             info(line)
@@ -608,43 +624,181 @@ def run_rollback(ops: Ops, current: Lock, previous: Lock, args: argparse.Namespa
     return rc
 
 
-def cmd_apply(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
-    return logged("apply", run_apply, ops, lock, args)
-
-
-def lock_config_problems(ops: Ops, lock: Lock) -> List[str]:
-    """The configuration checks (R4.5) of this machine's .env against the lock's commits, in temporary
-    worktrees, before anything is switched."""
+def prepare(ops: Ops, lock: Lock) -> List[str]:
+    """Everything a switch to `lock` needs, done while the platform keeps running, in temporary
+    worktrees: the missing commits, the configuration checks of this machine's .env (R4.5), the pinned
+    images and the extra images. Returns the configuration problems (then nothing was downloaded)."""
     for name in REPO_NAMES:
         ops.ensure_commit(lock.repos[name])
     cand = upd.create_candidate(ops, CANDIDATE_DIR, lock)
     try:
         cops = upd.candidate_ops(ops, cand)
-        return checks.candidate_config_problems(ops, cand.artemis, cops.services(lock))
+        services = cops.services(lock)
+        problems = checks.candidate_config_problems(ops, cand.artemis, services)
+        if problems:
+            return problems
+        build_missing_extra_images(cops, lock, services)
+        for svc in services:
+            if svc.kind == "build":  # the temporary compose names; the images keep their lock tags
+                ops.r.run(["docker", "rmi", cops.compose_image_name(svc.name)], check=False)
+        return []
     finally:
         upd.remove_candidate(ops, cand)
 
 
+def reexec() -> None:
+    """Continue with the tools just downloaded (production apply): the new version of ./ops itself."""
+    os.environ[CONTINUED_ENV] = "1"
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execv(sys.executable, [sys.executable, str(OPS_DIR / "ops"), *sys.argv[1:]])
+
+
+def move_to_approved(ops: Ops, args: argparse.Namespace) -> bool:
+    """Production: put the tools and the version set at the newest approved state (or, with --previous,
+    the one before the current). Returns True when they moved, so the caller continues with the new
+    tools."""
+    repo = OPS_DIR
+    changed = appr.changed_files(ops, repo)
+    if changed:
+        raise OpsError(
+            "Files of cybercover_ops were changed on this machine: " + ", ".join(changed)
+            + ". Production runs approved states only; ask a developer before discarding the changes."
+        )
+    appr.fetch(ops, repo)
+    head = appr.rev(ops, repo, "HEAD")
+    if args.previous:
+        approvals = appr.approval_commits(ops, repo, "HEAD", 2)
+        if not appr.is_approval(ops, repo, "HEAD") or len(approvals) < 2:
+            raise OpsError("There is no earlier approved state to go back to")
+        target, follow = approvals[1], False
+        info(f"Going back to the previous approved state {target[:12]}")
+    else:
+        target = appr.rev(ops, repo, f"origin/{appr.APPROVED}")
+        if not target:
+            raise OpsError(
+                f"No approved state yet: the branch `{appr.APPROVED}` does not exist (the test server creates it "
+                "with ./ops approve)"
+            )
+        follow = True
+        if target == head:
+            info(f"Already at the newest approved state {target[:12]}")
+            appr.move_to(ops, repo, target, follow_branch=True)  # also leaves a state set by --previous
+            return False
+        info(f"Newest approved state: {target[:12]}")
+    appr.move_to(ops, repo, target, follow_branch=follow)
+    return True
+
+
+def cmd_apply(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
+    if ops.role == "laptop" and not args.dev:
+        raise OpsError("On a laptop use ./ops apply --dev: Artemis and the images as approved, your add-on code as it is")
+    if args.dev and ops.role != "laptop":
+        raise OpsError("--dev is for laptops (a developer machine)")
+    if args.previous and ops.role != "production":
+        raise OpsError("--previous is for production; on the test server use ./ops rollback")
+    if ops.role == "production" and not os.environ.get(CONTINUED_ENV):
+        if move_to_approved(ops, args):
+            reexec()
+            return 0  # not reached, except in tests
+        lock = lockmod.load(LOCK_PATH)
+    return logged("apply", run_apply, ops, lock, args)
+
+
 def run_apply(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
-    """Production: after `git pull` of this repository, run exactly the lock tested elsewhere."""
+    """Install the lock in this repository: on production the approved state (move_to_approved ran
+    before), on the test server its own version set, on a laptop the approved Artemis and images."""
     ops.check_host()
     log_environment(ops)
-    if args.force:
+    info(f"Installing: " + ", ".join(f"{n} {lock.repos[n].commit[:12]}" for n in REPO_NAMES))
+    if ops.role == "production":
+        if not lock.tested() or not appr.is_approval(ops, OPS_DIR, "HEAD"):
+            raise OpsError(
+                "This state was not approved by the test server (no test record, or not an approval commit). "
+                "Nothing was changed."
+            )
+    elif not lock.tested():
+        warn("This version set has no test record of its own (it was not produced by ./ops update).")
+    if args.dev:
+        info("Laptop: not checking for pending tasks")
+    elif args.force:
         info("--force: not checking for pending tasks")
     else:
         refuse_if_pending(ops, "apply runs")
-    # This machine's .env may differ from the test server's, where update checked it.
-    problems = lock_config_problems(ops, lock)
+
+    info("Preparing everything while the platform keeps running ...")
+    problems = prepare(ops, lock)
     if problems:
-        info("Configuration checks failed (this machine's .env against the lock):")
+        title = "Configuration checks (this machine's .env against these versions):"
+        if not args.dev:
+            info(title.replace(":", " failed:"))
+            for problem in problems:
+                info(f"  {problem}")
+            info("Nothing was changed. Fix .env and run ./ops apply again.")
+            return 1
+        for problem in problems:
+            warn(f"configuration: {problem}")
+        build_missing_extra_images(ops, lock, ops.services(lock))
+    else:
+        info("Configuration checks: passed; images ready")
+
+    info("Switching ...")
+    if args.dev:
+        cmd_checkout(ops, lock, argparse.Namespace(dev=True))
+    else:
+        check_out_and_restart_addons(ops, lock)
+    return cmd_start(ops, lock, argparse.Namespace(dev=args.dev, wait=args.wait))
+
+
+# --- approve -------------------------------------------------------------------------------------
+
+
+def cmd_approve(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
+    return logged("approve", run_approve, ops, lock, args)
+
+
+def run_approve(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
+    """Test server: publish its tools and version set as the approved state (requirements R9.3)."""
+    repo = OPS_DIR
+    problems = []
+    if not lock.tested():
+        problems.append(
+            "the version set has no passing test record matching its versions: produce it with ./ops update "
+            "(not --skip-tests, not by hand)"
+        )
+    elif (lock.test_record or {}).get("machine") != socket.gethostname():
+        problems.append(f"the version set was tested on {lock.test_record.get('machine')}, not on this server")
+    other = [f for f in appr.changed_files(ops, repo) if f != LOCK_PATH.name]
+    if other:
+        problems.append("other files of cybercover_ops were changed here: " + ", ".join(other))
+    appr.fetch(ops, repo)
+    head, main_head = appr.rev(ops, repo, "HEAD"), appr.rev(ops, repo, f"origin/{appr.MAIN}")
+    if head != main_head:
+        problems.append(
+            "the tools here are not the newest published ones: run `git pull` (and ./ops start or ./ops update "
+            "with them) first"
+        )
+    if problems:
+        info("Not approved:")
         for problem in problems:
             info(f"  {problem}")
-        info("Nothing was changed. Fix .env and run ./ops apply again.")
         return 1
-    info("Configuration checks: passed")
-    check_out_and_restart_addons(ops, lock)
-    build_missing_extra_images(ops, lock, ops.services(lock))
-    return cmd_start(ops, lock, start_args(args.wait))
+
+    info("Checking that the server runs exactly this version set ...")
+    if report_status(ops, lock) != 0:
+        info("Not approved: the status report shows problems.")
+        return 1
+    approved_head = appr.rev(ops, repo, f"origin/{appr.APPROVED}")
+    if approved_head == head and LOCK_PATH.name not in appr.changed_files(ops, repo):
+        info("Nothing new to approve: this state is already the approved one.")
+        return 0
+    if not confirm("Approve this state for production?", args.yes):
+        info("Not approved.")
+        return 1
+    text = appr.message(lock, head or "", utcnow())
+    commit = appr.commit_and_publish(ops, repo, LOCK_PATH.name, text)
+    info(f"Approved and published: {commit[:12]}. Production installs it with ./ops apply.")
+    return 0
 
 
 # --- prune ---------------------------------------------------------------------------------------
@@ -755,9 +909,13 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("rollback", help="go back to the lock replaced by the last update (or rollback)")
     s.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     s.add_argument("--wait", type=int, default=DEFAULT_WAIT, help=f"seconds before the restart check (default {DEFAULT_WAIT})")
-    s = sub.add_parser("apply", help="production: check out the lock, build missing extra images and start")
+    s = sub.add_parser("apply", help="install the approved state (production), this version set (test) or, with --dev, the approved Artemis (laptop)")
     s.add_argument("--force", action="store_true", help="apply even if tasks are pending")
+    s.add_argument("--previous", action="store_true", help="production: install the approved state before the current one")
+    s.add_argument("--dev", action="store_true", help="laptop: Artemis and the images as approved; the add-on code stays as it is")
     s.add_argument("--wait", type=int, default=DEFAULT_WAIT, help=f"seconds before the restart check (default {DEFAULT_WAIT})")
+    s = sub.add_parser("approve", help="test server: publish its tools and version set as the approved state")
+    s.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     s = sub.add_parser("prune", help="remove images of older locks (keeps the current and the previous one)")
     s.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     s = sub.add_parser("stop", help="stop and remove all containers (volumes are kept)")
@@ -769,6 +927,10 @@ def main(argv: Optional[List[str]] = None, runner: Optional[Runner] = None) -> i
     args = build_parser().parse_args(argv)
     try:
         ops = Ops(OPS_DIR.parent, runner or Runner(verbose=args.verbose), proxy=proxymod.load(LOCAL_CONF))
+        ops.role, explicit = machine.load_role(LOCAL_CONF)
+        if not explicit and args.command in machine.ALLOWED:
+            info(f"No role set in local.conf ([machine] role): this machine counts as a {ops.role}.")
+        machine.check_allowed(args.command, ops.role)
         if args.command == "pin":
             current = lockmod.load(LOCK_PATH) if LOCK_PATH.exists() else None
             return cmd_pin(ops, current, args)
@@ -783,6 +945,7 @@ def main(argv: Optional[List[str]] = None, runner: Optional[Runner] = None) -> i
             "update": cmd_update,
             "rollback": cmd_rollback,
             "apply": cmd_apply,
+            "approve": cmd_approve,
             "prune": cmd_prune,
         }[args.command]
         return handler(ops, lock, args)

@@ -3,6 +3,11 @@
 # service (5001) are then reachable only on 127.0.0.1 of this machine.
 # After a change: ./ops start
 
+[machine]
+# What this machine is for: laptop (a developer machine), test (the test server) or production.
+# It decides which commands may run here; see "Three kinds of machines" in the README.
+role = laptop
+
 [proxy]
 # Public name of this server; it needs an A record pointing at the server.
 # On a developer machine use a name under .localhost, e.g. artemis.localhost.

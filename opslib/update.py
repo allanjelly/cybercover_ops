@@ -47,11 +47,13 @@ def fetch(ops: Ops, path: Path) -> None:
 
 
 def resolve(ops: Ops, path: Path, rev: str) -> str:
-    res = ops.r.run(["git", "-C", str(path), "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"], check=False)
-    sha = res.stdout.strip()
-    if res.returncode != 0 or len(sha) != 40:
-        raise OpsError(f"{path.name}: no commit {rev!r} (after git fetch)")
-    return sha
+    """A commit, a tag or a branch name; a branch published on GitHub may be given without `origin/`."""
+    for candidate in (rev, f"origin/{rev}"):
+        res = ops.r.run(["git", "-C", str(path), "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}"], check=False)
+        sha = res.stdout.strip()
+        if res.returncode == 0 and len(sha) == 40:
+            return sha
+    raise OpsError(f"{path.name}: no commit or branch {rev!r} (after git fetch)")
 
 
 def image_published(ops: Ops, ref: str) -> bool:

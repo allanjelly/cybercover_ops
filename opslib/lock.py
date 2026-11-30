@@ -4,7 +4,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict, Optional
 
 from .sh import OpsError
 
@@ -34,6 +34,20 @@ class Lock:
     repos: Dict[str, Repo]
     artemis_image_digest: str
     images: Dict[str, str] = field(default_factory=dict)  # third-party image reference -> digest
+    # Written by `update` when the candidate passed its checks and tests on a machine (requirements R9):
+    # {"machine", "date", "result": "passed", "versions"}. `approve` requires it; `pin` and
+    # `update --skip-tests` write none.
+    test_record: Optional[Dict[str, Any]] = None
+
+    def versions(self) -> Dict[str, str]:
+        """What the test record vouches for: the commits and the Artemis image digest."""
+        result = {name: self.repos[name].commit for name in REPO_NAMES}
+        result["certpl/artemis"] = self.artemis_image_digest
+        return result
+
+    def tested(self) -> bool:
+        record = self.test_record or {}
+        return record.get("result") == "passed" and record.get("versions") == self.versions()
 
     @property
     def artemis_commit(self) -> str:
@@ -63,6 +77,8 @@ class Lock:
             "artemis_image": {"repository": "certpl/artemis", "tag": self.artemis_commit, "digest": self.artemis_image_digest},
             "images": dict(sorted(self.images.items())),
         }
+        if self.test_record is not None:
+            data["test_record"] = self.test_record
         return json.dumps(data, indent=2) + "\n"
 
 
@@ -101,7 +117,10 @@ def parse(text: str) -> Lock:
     for ref, digest in images.items():
         if not DIGEST_RE.match(digest):
             raise OpsError(f"Lock file: digest of {ref} must be sha256:<64 hex>")
-    return Lock(repos, img["digest"], dict(images))
+    record = data.get("test_record")
+    if record is not None and not isinstance(record, dict):
+        raise OpsError("Lock file: test_record must be an object")
+    return Lock(repos, img["digest"], dict(images), record)
 
 
 def load(path: Path) -> Lock:

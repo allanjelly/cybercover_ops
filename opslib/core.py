@@ -113,6 +113,7 @@ class Ops:
         self.proxy = proxy
         self.project = project
         self.ops_compose = ops_compose
+        self.role = "laptop"  # set from local.conf by the command line (requirements R9)
         self._compose_checked = False
 
     # --- git -------------------------------------------------------------------------------------

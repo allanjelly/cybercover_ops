@@ -373,6 +373,15 @@ class OutboundTest(unittest.TestCase):
 
 
 class UpdateHelpersTest(unittest.TestCase):
+    def test_branch_names(self):
+        from opslib import update as upd
+
+        runner = FakeRunner({
+            ("git", "-C", "/r", "rev-parse", "--verify", "--quiet", "fix-x^{commit}"): Result(1, "", ""),
+            ("git", "-C", "/r", "rev-parse", "--verify", "--quiet", "origin/fix-x^{commit}"): ok("7" * 40 + "\n"),
+        })
+        self.assertEqual(upd.resolve(Ops(Path("/a"), runner), Path("/r"), "fix-x"), "7" * 40)
+
     def test_newest_commit_with_a_published_image(self):
         from opslib import update as upd
 
@@ -495,6 +504,7 @@ class UpdateCommandTest(unittest.TestCase):
         self.assertEqual(lockmod.load(cli.PREVIOUS_LOCK_PATH).repos["Artemis"].commit, A)
         self.assertIn("Configuration checks: passed", out)
         self.assertIn("both add-ons passed", out)
+        self.assertTrue(new.tested(), "update writes a test record when the tests passed")
         cli.upd.run_addon_tests.assert_called_once()
         self.assertEqual(self.start.call_count, 1)
         self.assertIn(["check_out", "Artemis"], ops.r.calls)
@@ -564,9 +574,24 @@ class UpdateCommandTest(unittest.TestCase):
         rc, _ = quiet(cli.cmd_update, FakeOps(), self.current, self.args(skip_tests=True))
         self.assertEqual(rc, 0)
         cli.upd.run_addon_tests.assert_not_called()
+        self.assertIsNone(lockmod.load(cli.LOCK_PATH).test_record, "an untested result cannot be approved")
+
+    def test_already_newest_but_untested_is_tested(self):
+        from unittest import mock
+
+        with mock.patch.object(cli.upd, "choose_artemis_commit", return_value=(A, [])), mock.patch.object(
+            cli.upd, "resolve", side_effect=lambda ops, path, rev: {"Artemis-modules-extra": E, "cybercover_incremental": I, "cybercover_reports": R}[path.name]
+        ):
+            rc, out = quiet(cli.cmd_update, FakeOps(), self.current, self.args())
+        self.assertEqual(rc, 0)
+        self.assertIn("no test record here", out)
+        cli.upd.run_addon_tests.assert_called_once()
+        self.assertTrue(lockmod.load(cli.LOCK_PATH).tested())
 
     def test_already_newest(self):
         from unittest import mock
+
+        self.current.test_record = {"machine": "m", "date": "d", "result": "passed", "versions": self.current.versions()}
 
         with mock.patch.object(cli.upd, "choose_artemis_commit", return_value=(A, [])), mock.patch.object(
             cli.upd, "resolve", side_effect=lambda ops, path, rev: {"Artemis-modules-extra": E, "cybercover_incremental": I, "cybercover_reports": R}[path.name]
@@ -876,32 +901,232 @@ class PruneTest(unittest.TestCase):
 
 
 class ApplyTest(unittest.TestCase):
-    def run_apply(self, problems):
+    def run_apply(self, problems, role="test", **kw):
         from unittest import mock
 
         ops = FakeOps()
+        ops.role = role
         ops.checkouts = lambda l: [Checkout(l.repos[n], True, "f" * 40, "") for n in REPO_NAMES]
+        args = dict(force=False, wait=0, dev=False, previous=False)
+        args.update(kw)
+        lock = make_lock()
         with tempfile.TemporaryDirectory() as d, mock.patch.object(cli, "LOG_DIR", Path(d)), \
                 mock.patch.object(cli.upd, "pending_tasks", return_value=0), \
-                mock.patch.object(cli, "lock_config_problems", return_value=problems), \
+                mock.patch.object(cli, "prepare", return_value=problems) as prepare, \
                 mock.patch.object(cli, "build_missing_extra_images"), \
                 mock.patch.object(cli, "cmd_start", return_value=0) as start:
-            rc, out = quiet(cli.cmd_apply, ops, make_lock(), argparse.Namespace(force=False, wait=0))
-        return rc, out, ops, start
+            rc, out = quiet(cli.cmd_apply, ops, lock, argparse.Namespace(**args))
+        return rc, out, ops, start, prepare
 
     def test_config_problem_changes_nothing(self):
-        rc, out, ops, start = self.run_apply(["MODULES_DISABLED_BY_DEFAULT lacks humble"])
+        rc, out, ops, start, _ = self.run_apply(["MODULES_DISABLED_BY_DEFAULT lacks humble"])
         self.assertEqual(rc, 1)
         self.assertIn("lacks humble", out)
         self.assertFalse(any(c[0] == "check_out" for c in ops.r.calls))
         start.assert_not_called()
 
-    def test_config_ok_applies(self):
-        rc, out, ops, start = self.run_apply([])
+    def test_prepares_before_switching(self):
+        rc, out, ops, start, prepare = self.run_apply([])
         self.assertEqual(rc, 0)
-        self.assertIn("Configuration checks: passed", out)
+        self.assertLess(out.index("Preparing everything"), out.index("Switching"))
         self.assertIn(["check_out", "Artemis"], ops.r.calls)
         start.assert_called_once()
+
+    def test_laptop_needs_dev_and_keeps_the_addons(self):
+        result, _, _, _, _ = self.run_apply([], role="laptop")
+        self.assertIsInstance(result, OpsError)
+        rc, out, ops, start, _ = self.run_apply(["a laptop .env difference"], role="laptop", dev=True)
+        self.assertEqual(rc, 0)
+        self.assertIn(["check_out", "Artemis"], ops.r.calls)
+        self.assertNotIn(["check_out", "cybercover_reports"], ops.r.calls)
+        self.assertTrue(start.call_args.args[2].dev)
+
+    def test_previous_only_on_production(self):
+        result, _, _, _, _ = self.run_apply([], role="test", previous=True)
+        self.assertIsInstance(result, OpsError)
+
+
+class ParserTest(unittest.TestCase):
+    def test_options_of_the_lifecycle_commands(self):
+        parser = cli.build_parser()
+        args = parser.parse_args(["apply", "--dev", "--wait", "5"])
+        self.assertEqual((args.dev, args.wait, args.previous, args.force), (True, 5, False, False))
+        self.assertTrue(parser.parse_args(["apply", "--previous"]).previous)
+        self.assertTrue(parser.parse_args(["approve", "--yes"]).yes)
+        args = parser.parse_args(["update", "--cybercover-only", "--incremental", "fix-x", "--wait", "1"])
+        self.assertEqual((args.cybercover_only, args.incremental, args.wait), (True, "fix-x", 1))
+
+
+class RolesTest(unittest.TestCase):
+    def role(self, text):
+        from opslib import machine
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "local.conf"
+            path.write_text(text)
+            return machine.load_role(path)
+
+    def test_load_role(self):
+        from opslib import machine
+
+        self.assertEqual(machine.load_role(Path("/nonexistent")), ("laptop", False))
+        self.assertEqual(self.role("[proxy]\ndomain =\n"), ("laptop", False))
+        self.assertEqual(self.role("[machine]\nrole = test  # the test server\n"), ("test", True))
+        with self.assertRaises(OpsError):
+            self.role("[machine]\nrole = staging\n")
+
+    def test_allowed_commands(self):
+        from opslib import machine
+
+        for command, role in [("update", "production"), ("rollback", "production"), ("approve", "laptop"),
+                              ("approve", "production"), ("pin", "test"), ("pin", "production")]:
+            with self.subTest(command=command, role=role), self.assertRaises(OpsError):
+                machine.check_allowed(command, role)
+        for command, role in [("update", "test"), ("approve", "test"), ("apply", "production"), ("pin", "laptop"),
+                              ("start", "production"), ("prune", "production")]:
+            machine.check_allowed(command, role)
+
+    def test_main_refuses_by_role(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d:
+            conf = Path(d) / "local.conf"
+            conf.write_text("[machine]\nrole = production\n")
+            with mock.patch.object(cli, "LOCAL_CONF", conf), redirect_stdout(io.StringIO()), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                rc = cli.main(["update"])
+        self.assertEqual(rc, 2)
+        self.assertIn("not allowed on a production machine", err.getvalue())
+
+
+class TestRecordTest(unittest.TestCase):
+    def test_round_trip_and_matching_versions(self):
+        lock = make_lock()
+        self.assertFalse(lock.tested())
+        lock.test_record = {"machine": "m", "date": "d", "result": "passed", "versions": lock.versions()}
+        again = lockmod.parse(lock.to_json())
+        self.assertTrue(again.tested())
+        again.repos["cybercover_reports"] = Repo("cybercover_reports", "u", "9" * 40)
+        self.assertFalse(again.tested(), "a record does not vouch for other versions")
+        self.assertNotIn("test_record", make_lock().to_json())
+
+
+def _git(repo, *args):
+    import subprocess
+
+    env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+           "PATH": "/usr/bin:/bin", "HOME": str(repo)}
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, env=env).stdout.strip()
+
+
+class ApprovalFlowTest(unittest.TestCase):
+    """approve and production apply against real git repositories: a bare "GitHub" repository, the test
+    server's clone and a production clone."""
+
+    def setUp(self):
+        import socket
+        import subprocess
+        from unittest import mock
+
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.origin, self.test, self.prod = root / "origin.git", root / "test", root / "prod"
+        subprocess.run(["git", "init", "--quiet", "--bare", "-b", "main", str(self.origin)], check=True)
+        subprocess.run(["git", "clone", "--quiet", str(self.origin), str(self.test)], check=True, capture_output=True)
+        self.lock = make_lock()
+        self.lock.test_record = {"machine": socket.gethostname(), "date": "d", "result": "passed",
+                                 "versions": self.lock.versions()}
+        lockmod.save(self.test / "cybercover.lock.json", make_lock())
+        _git(self.test, "add", "cybercover.lock.json")
+        _git(self.test, "commit", "--quiet", "-m", "tools")
+        _git(self.test, "push", "--quiet", "origin", "HEAD:main")
+        self.patches = [
+            mock.patch.object(cli, "LOG_DIR", root / "logs"),
+            mock.patch.object(cli, "report_status", return_value=0),
+        ]
+        for p in self.patches:
+            p.start()
+        self.addCleanup(mock.patch.stopall)
+        self.addCleanup(self.tmp.cleanup)
+
+    def ops(self):
+        from opslib.sh import Runner
+
+        ops = FakeOps()
+        ops.r = Runner()
+        return ops
+
+    def approve(self, lock):
+        from unittest import mock
+
+        lockmod.save(self.test / "cybercover.lock.json", lock)
+        with mock.patch.object(cli, "OPS_DIR", self.test), mock.patch.object(cli, "LOCK_PATH", self.test / "cybercover.lock.json"):
+            return quiet(cli.cmd_approve, self.ops(), lock, argparse.Namespace(yes=True))
+
+    def test_approve_publishes_to_main_and_approved(self):
+        rc, out = self.approve(self.lock)
+        self.assertEqual(rc, 0, out)
+        main = _git(self.origin, "rev-parse", "main")
+        self.assertEqual(main, _git(self.origin, "rev-parse", "approved"))
+        self.assertTrue(_git(self.origin, "log", "-1", "--format=%s", "approved").startswith("Approved:"))
+        published = lockmod.parse(_git(self.origin, "show", "approved:cybercover.lock.json"))
+        self.assertTrue(published.tested())
+
+    def test_approve_refuses_untested_or_outdated(self):
+        rc, out = self.approve(make_lock())  # e.g. written by pin: no test record
+        self.assertEqual(rc, 1)
+        self.assertIn("no passing test record", out)
+        self.assertFalse(_git(self.origin, "branch", "--list", "approved"))
+
+        other = self.tmp.name + "/dev"
+        _git(Path(self.tmp.name), "clone", "--quiet", str(self.origin), other)
+        (Path(other) / "x.py").write_text("x")
+        _git(Path(other), "add", "x.py")
+        _git(Path(other), "commit", "--quiet", "-m", "newer tools")
+        _git(Path(other), "push", "--quiet", "origin", "HEAD:main")
+        rc, out = self.approve(self.lock)
+        self.assertEqual(rc, 1)
+        self.assertIn("not the newest published", out)
+
+    def test_production_follows_approved_and_goes_back(self):
+        from unittest import mock
+
+        self.assertEqual(self.approve(self.lock)[0], 0)
+        first = _git(self.origin, "rev-parse", "approved")
+        _git(Path(self.tmp.name), "clone", "--quiet", "--branch", "approved", str(self.origin), str(self.prod))
+
+        second = lockmod.parse(self.lock.to_json())
+        second.repos["cybercover_reports"] = Repo("cybercover_reports", "u", "9" * 40)
+        second.test_record = dict(self.lock.test_record, versions=second.versions())
+        self.assertEqual(self.approve(second)[0], 0)
+        newest = _git(self.origin, "rev-parse", "approved")
+
+        def apply(previous=False):
+            with mock.patch.object(cli, "OPS_DIR", self.prod):
+                return quiet(cli.move_to_approved, self.ops(), argparse.Namespace(previous=previous))
+
+        moved, _ = apply()
+        self.assertTrue(moved)
+        self.assertEqual(_git(self.prod, "rev-parse", "HEAD"), newest)
+        self.assertEqual(lockmod.load(self.prod / "cybercover.lock.json").repos["cybercover_reports"].commit, "9" * 40)
+        moved, _ = apply()
+        self.assertFalse(moved, "already at the newest approved state")
+        moved, _ = apply(previous=True)
+        self.assertTrue(moved)
+        self.assertEqual(_git(self.prod, "rev-parse", "HEAD"), first)
+        moved, _ = apply()
+        self.assertTrue(moved)
+        self.assertEqual(_git(self.prod, "rev-parse", "HEAD"), newest)
+
+    def test_production_refuses_local_changes(self):
+        from unittest import mock
+
+        self.assertEqual(self.approve(self.lock)[0], 0)
+        _git(Path(self.tmp.name), "clone", "--quiet", "--branch", "approved", str(self.origin), str(self.prod))
+        (self.prod / "cybercover.lock.json").write_text("edited")
+        with mock.patch.object(cli, "OPS_DIR", self.prod):
+            result, _ = quiet(cli.move_to_approved, self.ops(), argparse.Namespace(previous=False))
+        self.assertIsInstance(result, OpsError)
 
 
 class StopTest(unittest.TestCase):
