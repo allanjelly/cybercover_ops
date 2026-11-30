@@ -11,11 +11,11 @@
     },
     "cybercover_incremental": {
       "url": "https://github.com/allanjelly/cybercover_incremental.git",
-      "commit": "6cefb8b7363f2f688dfa61c7f7f55f306366ecda"
+      "commit": "57a3aedd43c5b4f41fd08d589e3d77e677885b00"
     },
     "cybercover_reports": {
       "url": "https://github.com/allanjelly/cybercover_reports",
-      "commit": "b8e605f8ee37fb79abf99bee1e947b8d66480633"
+      "commit": "85836777059a7b208abb1af7cd83acaf4af7258a"
     }
   },
   "artemis_image": {
@@ -30,5 +30,18 @@
     "certpl/karton-system:v5.3.3": "sha256:ad16b9f3ecd8c590b8a85402d95c88802b5157b8fba1464d4b31c036892d889e",
     "postgres:16": "sha256:933463a6c8eba2b9f5cd414138738cd8d5519cd2c471214c222652f547a66a32",
     "redis:7.2.4": "sha256:5a93f6b2e391b78e8bd3f9e7e1e1e06aeb5295043b4703fb88392835cec924a0"
+  },
+  "test_record": {
+    "machine": "vps16521",
+    "date": "2026-11-30 13:22 UTC",
+    "result": "passed",
+    "versions": {
+      "Artemis": "e5e0167b96915e743b0dd2f85fa4b6373f6dea4d",
+      "Artemis-modules-extra": "3380795e027ae9a1dead276a4fcf8802fac2cb37",
+      "cybercover_incremental": "57a3aedd43c5b4f41fd08d589e3d77e677885b00",
+      "cybercover_reports": "85836777059a7b208abb1af7cd83acaf4af7258a",
+      "certpl/artemis": "sha256:41700a88c51b955761d305d643de63c11b183ce6d40e3415b7f171884c1d8bca"
+    },
+    "tools": "7f7967e7795efbeb"
   }
 }
