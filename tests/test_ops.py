@@ -774,7 +774,7 @@ class ExpectedRestartsTest(unittest.TestCase):
 class StartupRestartsTest(unittest.TestCase):
     NOW = ExpectedRestartsTest.NOW
 
-    def status(self, restarts, created_min_ago, started_min_ago, state="running"):
+    def status(self, restarts, created_min_ago, started_min_ago, state="running", baseline=None, window=None):
         import datetime
         from unittest import mock
 
@@ -783,13 +783,14 @@ class StartupRestartsTest(unittest.TestCase):
         c = Container(
             "artemis-karton-drupal_scanner-1", "karton-drupal_scanner", "id", state, restarts, False,
             self.NOW - datetime.timedelta(minutes=created_min_ago), self.NOW - datetime.timedelta(minutes=started_min_ago),
+            cid="c1",
         )
         ops = FakeOps(services=services, images={lock.artemis_image_by_digest: "id"}, containers=[c])
         with mock.patch.object(cli, "utcnow", return_value=self.NOW):
-            return quiet(cli.report_status, ops, lock, services)
+            return quiet(lambda: cli.report_status(ops, lock, services, baseline=baseline, window=window))
 
     def test_startup_restart_then_stable_is_a_warning(self):
-        rc, out = self.status(1, created_min_ago=90, started_min_ago=86)
+        rc, out = self.status(1, created_min_ago=40, started_min_ago=36)
         self.assertEqual(rc, 0)
         self.assertIn("during start-up, running without restarts since", out)
         self.assertIn("<-- warning", out)
@@ -801,9 +802,38 @@ class StartupRestartsTest(unittest.TestCase):
         self.assertIn("run ./ops status again in a few minutes", out)
 
     def test_restart_after_start_up_is_a_problem(self):
-        rc, out = self.status(1, created_min_ago=300, started_min_ago=60)
+        rc, out = self.status(1, created_min_ago=300, started_min_ago=50)
         self.assertEqual(rc, 1)
         self.assertIn("restarted 1x (docker logs", out)
+
+    def test_old_restarts_are_not_a_problem(self):
+        # the test server on 2026-11-30: restarted twice 23 hours ago, running since
+        rc, out = self.status(2, created_min_ago=2 * 24 * 60, started_min_ago=23 * 60)
+        self.assertEqual(rc, 0)
+        self.assertIn("1 containers restarted only longer ago than 1:00:00", out)
+        import datetime
+
+        rc, _ = self.status(2, created_min_ago=2 * 24 * 60, started_min_ago=23 * 60, window=datetime.timedelta(days=1))
+        self.assertEqual(rc, 1, "--since 24h shows it again")
+
+    def test_operation_counts_only_its_own_restarts(self):
+        rc, out = self.status(2, created_min_ago=2 * 24 * 60, started_min_ago=1, baseline={"c1": 2})
+        self.assertEqual(rc, 0, "the two restarts happened before the operation")
+        self.assertIn("before this operation", out)
+        rc, out = self.status(3, created_min_ago=2 * 24 * 60, started_min_ago=1, baseline={"c1": 2})
+        self.assertEqual(rc, 1)
+        self.assertIn("restarted 1x", out)
+        rc, out = self.status(1, created_min_ago=2, started_min_ago=1, baseline={})
+        self.assertEqual(rc, 1, "a container created by the operation counts all its restarts")
+
+    def test_parse_duration(self):
+        import datetime
+
+        self.assertEqual(cli.parse_duration("90"), datetime.timedelta(minutes=90))
+        self.assertEqual(cli.parse_duration("24h"), datetime.timedelta(hours=24))
+        self.assertEqual(cli.parse_duration("2d"), datetime.timedelta(days=2))
+        with self.assertRaises(OpsError):
+            cli.parse_duration("yesterday")
 
     def test_restarting_container_is_a_problem(self):
         rc, out = self.status(17, created_min_ago=8, started_min_ago=0, state="restarting")

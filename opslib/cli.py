@@ -8,7 +8,7 @@ import socket
 import sys
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from . import lock as lockmod
 from . import proxy as proxymod
@@ -18,7 +18,7 @@ from . import machine
 from . import update as upd
 from .out import info, log_to, warn
 from . import out
-from .core import ARTEMIS_LATEST, OUTBOUND_SERVICE, Checkout, Ops, addon
+from .core import ARTEMIS_LATEST, EXITS_BY_DESIGN, OUTBOUND_SERVICE, Checkout, Ops, addon
 from .lock import ADDON_REPOS, CORE_REPOS, REPO_NAMES, Lock, Repo
 from .sh import OpsError, Runner
 
@@ -36,6 +36,9 @@ PROGRESS_EVERY = 30  # seconds between messages while start waits
 # they are only a warning. Docker never resets RestartCount, so without this they would stay a problem.
 STARTUP_WINDOW = datetime.timedelta(minutes=10)
 STABLE_AFTER = datetime.timedelta(minutes=5)
+# Docker's RestartCount only grows. An operation (start, update, apply, rollback) reports the restarts since
+# it began; a plain `status` those of containers that (re)started within this window (--since).
+DEFAULT_WINDOW = "1h"
 
 
 def utcnow() -> datetime.datetime:
@@ -196,6 +199,10 @@ def build_extra_images(ops: Ops, lock: Lock, services, no_cache: bool) -> None:
 
 def cmd_start(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
     ops.check_host()
+    # update, apply and rollback pass the counts from their own beginning
+    baseline = getattr(args, "baseline", None)
+    if baseline is None:
+        baseline = restart_baseline(ops)
     for w in ops.env_warnings(lock):
         warn(w)
     problems = verify_checkouts(ops, lock, args.dev)
@@ -239,7 +246,7 @@ def cmd_start(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
     )
     if args.wait:
         wait(args.wait)
-    return report_status(ops, lock, services, args.dev)
+    return report_status(ops, lock, services, args.dev, baseline=baseline)
 
 
 def wait(seconds: int) -> None:
@@ -279,8 +286,38 @@ def describe_proxy(ops: Ops) -> str:
     return f"https://{p.domain}{port}/api/ and /cybercover/ (tls {p.tls}; allowed: {allow})"
 
 
-def report_status(ops: Ops, lock: Lock, services=None, dev: bool = False) -> int:
+def parse_duration(text: str) -> datetime.timedelta:
+    m = re.fullmatch(r"\s*(\d+)\s*([mhd]?)\s*", text or "")
+    if not m:
+        raise OpsError(f"Not a duration: {text!r} (e.g. 30m, 1h, 2d)")
+    unit = {"m": "minutes", "h": "hours", "d": "days", "": "minutes"}[m.group(2)]
+    return datetime.timedelta(**{unit: int(m.group(1))})
+
+
+def restart_baseline(ops: Ops) -> Dict[str, int]:
+    """The restart count of every container now, so that an operation reports only its own restarts."""
+    return {c.cid: c.restart_count for c in ops.containers() if c.cid}
+
+
+def new_restarts(c, now: datetime.datetime, baseline: Optional[Dict[str, int]], window: datetime.timedelta) -> int:
+    """Restarts that belong to this report: since the baseline, or within the window."""
+    if baseline is not None:
+        return max(0, c.restart_count - baseline.get(c.cid, 0))  # a new container was not in the baseline
+    if c.started is not None and now - c.started > window:
+        return 0  # running without a restart for longer than the window
+    return c.restart_count
+
+
+def report_status(
+    ops: Ops,
+    lock: Lock,
+    services=None,
+    dev: bool = False,
+    baseline: Optional[Dict[str, int]] = None,
+    window: Optional[datetime.timedelta] = None,
+) -> int:
     services = services if services is not None else ops.services(lock)
+    window = window if window is not None else parse_duration(DEFAULT_WINDOW)
     failures = 0
     info(f"Machine: {ops.role}")
     info(f"Proxy: {describe_proxy(ops)}")
@@ -298,6 +335,7 @@ def report_status(ops: Ops, lock: Lock, services=None, dev: bool = False) -> int
     by_service = {c.service: c for c in containers}
     now = utcnow()
     warnings = 0
+    earlier = 0
     info("Containers:")
     for svc in services:
         c = by_service.get(svc.name)
@@ -310,25 +348,32 @@ def report_status(ops: Ops, lock: Lock, services=None, dev: bool = False) -> int
             notes.append("image differs from the lock")
         if c.status != "running":
             notes.append(f"status {c.status}")
-        if c.restart_count > ops.allowed_restarts(c, now):
+        recent = new_restarts(c, now, baseline, window)
+        by_design = c.service in EXITS_BY_DESIGN and (c.restart_count <= ops.allowed_restarts(c, now) or recent <= 1)
+        if recent and not by_design:
             kind = classify_restarts(c, now)
             if kind == "startup-stable" and not notes:
                 warnings += 1
                 info(
-                    f"  {svc.name}: restarted {c.restart_count}x during start-up, running without restarts since "
+                    f"  {svc.name}: restarted {recent}x during start-up, running without restarts since "
                     f"{c.started.astimezone().strftime('%Y-%m-%d %H:%M')} (docker logs --tail=40 {c.name})   <-- warning"
                 )
                 continue
             if kind == "startup-recent":
                 notes.append(
-                    f"restarted {c.restart_count}x during start-up, last start {int((now - c.started).total_seconds())}s ago; "
+                    f"restarted {recent}x during start-up, last start {int((now - c.started).total_seconds())}s ago; "
                     f"run ./ops status again in a few minutes (docker logs --tail=40 {c.name})"
                 )
             else:
-                notes.append(f"restarted {c.restart_count}x (docker logs --tail=40 {c.name})")
+                notes.append(f"restarted {recent}x (docker logs --tail=40 {c.name})")
+        elif c.restart_count > recent and c.service not in EXITS_BY_DESIGN:
+            earlier += 1
         if notes:
             failures += 1
             info(f"  {svc.name}: " + "; ".join(notes) + "   <-- problem")
+    if earlier:
+        when = "before this operation" if baseline is not None else f"only longer ago than {window}"
+        info(f"  ({earlier} containers restarted {when}; not counted. ./ops status --since 24h shows them)")
     known = {s.name for s in services}
     for c in containers:
         if c.service not in known:
@@ -370,7 +415,7 @@ def report_status(ops: Ops, lock: Lock, services=None, dev: bool = False) -> int
 def cmd_status(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
     for w in ops.env_warnings(lock):
         warn(w)
-    return report_status(ops, lock, dev=args.dev)
+    return report_status(ops, lock, dev=args.dev, window=parse_duration(args.since))
 
 
 # --- stop ----------------------------------------------------------------------------------------
@@ -415,8 +460,8 @@ def cmd_stop(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
 # --- update / rollback / apply -------------------------------------------------------------------
 
 
-def start_args(wait: int) -> argparse.Namespace:
-    return argparse.Namespace(dev=False, wait=wait)
+def start_args(wait: int, baseline: Optional[Dict[str, int]] = None) -> argparse.Namespace:
+    return argparse.Namespace(dev=False, wait=wait, baseline=baseline)
 
 
 def log_path(kind: str) -> Path:
@@ -493,6 +538,7 @@ def cmd_update(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
 
 def run_update(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
     ops.check_host()
+    baseline = restart_baseline(ops)
     log_environment(ops)
     problems = verify_checkouts(ops, current, dev=False)
     if problems:
@@ -570,7 +616,7 @@ def run_update(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
         applied = True
         info(f"Wrote {LOCK_PATH.name}; the previous lock is in {PREVIOUS_LOCK_PATH.name} (./ops rollback)")
         check_out_and_restart_addons(ops, draft)
-        rc = cmd_start(ops, draft, start_args(args.wait))
+        rc = cmd_start(ops, draft, start_args(args.wait, baseline))
     finally:
         upd.remove_candidate(ops, cand)
         if not applied:
@@ -579,8 +625,7 @@ def run_update(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
     if rc:
         info("Post-update check failed. To go back: ./ops rollback")
     info(
-        "Next: review `git diff cybercover.lock.json` in cybercover_ops, commit and push it. "
-        "Production then runs `git pull` there and `./ops apply`."
+        "Next: check a full and an incremental scan; then ./ops approve publishes this state for production."
     )
     return rc
 
@@ -605,6 +650,7 @@ def cmd_rollback(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
 
 def run_rollback(ops: Ops, current: Lock, previous: Lock, args: argparse.Namespace) -> int:
     ops.check_host()
+    baseline = restart_baseline(ops)
     log_environment(ops)
     pending = upd.pending_tasks(ops)
     if pending:
@@ -619,8 +665,8 @@ def run_rollback(ops: Ops, current: Lock, previous: Lock, args: argparse.Namespa
     lockmod.save(PREVIOUS_LOCK_PATH, current)  # swapped, so a second rollback undoes the first
     lockmod.save(LOCK_PATH, previous)
     build_missing_extra_images(ops, previous, ops.services(previous))
-    rc = cmd_start(ops, previous, start_args(args.wait))
-    info("The lock file is back at the previous version: commit and push that too if it was pushed before.")
+    rc = cmd_start(ops, previous, start_args(args.wait, baseline))
+    info("The version set is back at the previous one; ./ops approve publishes it if production should follow.")
     return rc
 
 
@@ -709,6 +755,7 @@ def run_apply(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
     """Install the lock in this repository: on production the approved state (move_to_approved ran
     before), on the test server its own version set, on a laptop the approved Artemis and images."""
     ops.check_host()
+    baseline = restart_baseline(ops)
     log_environment(ops)
     info(f"Installing: " + ", ".join(f"{n} {lock.repos[n].commit[:12]}" for n in REPO_NAMES))
     if ops.role == "production":
@@ -747,7 +794,7 @@ def run_apply(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
         cmd_checkout(ops, lock, argparse.Namespace(dev=True))
     else:
         check_out_and_restart_addons(ops, lock)
-    return cmd_start(ops, lock, argparse.Namespace(dev=args.dev, wait=args.wait))
+    return cmd_start(ops, lock, argparse.Namespace(dev=args.dev, wait=args.wait, baseline=baseline))
 
 
 # --- approve -------------------------------------------------------------------------------------
@@ -893,6 +940,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--wait", type=int, default=DEFAULT_WAIT, help=f"seconds before the restart check (default {DEFAULT_WAIT})")
     s = sub.add_parser("status", help="compare checkouts and running containers with the lock")
     s.add_argument("--dev", action="store_true", help="developer machine: add-on checkouts may differ")
+    s.add_argument("--since", default=DEFAULT_WINDOW, help=f"report restarts of containers that (re)started within this time (default {DEFAULT_WINDOW}; e.g. 30m, 24h, 2d)")
     s = sub.add_parser("update", help="move the lock to the newest commits (or the given ones) and apply it")
     only = s.add_mutually_exclusive_group()
     only.add_argument("--artemis-only", action="store_true", help="upgrade Artemis and Artemis-modules-extra; keep the Cybercover add-ons")

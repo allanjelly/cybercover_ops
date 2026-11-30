@@ -78,6 +78,7 @@ class Container:
     oneoff: bool
     created: Optional[datetime.datetime] = None
     started: Optional[datetime.datetime] = None  # the last (re)start
+    cid: str = ""  # container id: a recreated container starts with a new id and a restart count of 0
 
 
 # Services that exit after each run by design and are started again by `restart: always`:
@@ -372,6 +373,7 @@ class Ops:
                     oneoff=labels.get("com.docker.compose.oneoff") == "True",
                     created=parse_docker_time(c.get("Created", "")),
                     started=parse_docker_time(c.get("State", {}).get("StartedAt", "")),
+                    cid=c.get("Id", ""),
                 )
             )
         return result

@@ -228,7 +228,7 @@ same on production.
 | Command | What it does |
 |---|---|
 | `./ops start` | Starts everything at the machine's versions, waits 3 minutes (a countdown; Ctrl+C skips it) and prints the status report. |
-| `./ops status` | Checks that every component runs at its version, that nothing keeps restarting, that the containers reach the internet, that both APIs answer and that the Cybercover modules are registered. "OK" on the last line means all is well; problems are marked `<-- problem`, minor notes `<-- warning`. |
+| `./ops status` | Checks that every component runs at its version, that nothing restarted in the last hour (`--since 24h` looks further back), that the containers reach the internet, that both APIs answer and that the Cybercover modules are registered. "OK" on the last line means all is well; problems are marked `<-- problem`, minor notes `<-- warning`. |
 | `./ops stop` | Stops everything. Scan results and settings are kept. |
 | `./ops stop --emergency` | For a server that barely responds: stops everything forcibly. |
 
@@ -346,7 +346,7 @@ production gets it with the next approval.
 
 | What you see | What it means and what to do |
 |---|---|
-| `status`: a module `restarted Nx ... <-- problem` | It keeps crashing. `docker logs --tail=40 <name>` shows why; send it to a developer. Right after `start`, run `./ops status` again in a few minutes: modules that download data at start sometimes need a second try. |
+| `status`: a module `restarted Nx ... <-- problem` | It crashed recently: within the last hour, or, after `start`, `update`, `apply` or `rollback`, since that command began. Older restarts are only counted in one summary line. `docker logs --tail=40 <name>` shows why; send it to a developer. Right after `start`, run `./ops status` again in a few minutes: modules that download data at start sometimes need a second try. |
 | `status`: `... during start-up ... <-- warning` | A module needed a second try while everything started, and has run fine since. Nothing to do. |
 | `status`: containers `cannot reach the internet` | Scans reach nothing. Usually Docker's setting `"iptables": false` in `/etc/docker/daemon.json`: remove it, then `./ops stop`, `sudo systemctl restart docker`, `./ops start`. |
 | `update` or `apply`: `tasks are pending` | Scans are running. Try again when they have finished. |
@@ -371,7 +371,7 @@ prints every command it runs. Every `update`, `rollback`, `approve` and `apply` 
 | `checkout` | all | Checks out the lock's commits (detached HEAD); refuses, changing nothing, on local changes. `--dev`: leaves the add-ons alone. |
 | `build-extra` | all | Builds the Artemis-modules-extra images FROM the pinned Artemis image, verifies the base layers, tags them `cybercover-extra/<service>:a<artemis 12>-e<extra 12>`. `--no-cache`. |
 | `start` | all | Writes the proxy configuration, pulls missing pinned images by digest, `compose up -d --remove-orphans --no-build --pull never`, waits (`--wait`, default 180 s), `status`. `--dev`. |
-| `status` | all | Checkouts and container images against the lock; restarts (autoarchiver once per `AUTOARCHIVER_INTERVAL_SECONDS` by design; restarts within 10 minutes of creation are a warning after 5 stable minutes); outbound TLS to github.com from `web`; `/api/analyses`, `/cybercover/posture`, registration of both Cybercover modules. Exit status 1 on a problem. `--dev`. |
+| `status` | all | Checkouts and container images against the lock; restarts: of containers that (re)started within `--since` (default 1 h), or, at the end of `start`, `update`, `apply` and `rollback`, those since the command began (a snapshot of Docker's RestartCount, which never resets); autoarchiver restarts once per `AUTOARCHIVER_INTERVAL_SECONDS` by design; restarts within 10 minutes of a container's creation are a warning after 5 stable minutes. Outbound TLS to github.com from `web`; `/api/analyses`, `/cybercover/posture`, registration of both Cybercover modules. Exit status 1 on a problem. `--dev`. |
 | `stop` | all | `compose down --remove-orphans` with all profiles, then removes leftover project containers; never `-v`. `--emergency`: `docker update --restart=no` and `docker kill` first. |
 | `update` | test, laptop | See below. `--artemis-only`, `--cybercover-only`, `--artemis/--extra/--incremental/--reports <commit or branch>`, `--refresh` (re-pull third-party images), `--no-cache`, `--skip-tests` (laptop: an untested Artemis to work with; test: exceptional, the result cannot be approved), `--yes`, `--wait`. |
 | `rollback` | test, laptop | Swaps `cybercover.lock.json` with `cybercover.lock.previous.json`, checks out, starts. |
