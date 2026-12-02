@@ -38,7 +38,7 @@ class FakeRunner:
         # A recent compose by default; a test may override it.
         self.responses = {("docker", "compose", "version", "--short"): Result(0, "2.40.3\n", ""), **(responses or {})}
 
-    def run(self, cmd, cwd=None, env=None, check=True, capture=True, timeout=None) -> Result:
+    def run(self, cmd, cwd=None, env=None, check=True, capture=True, timeout=None, may_prompt=False) -> Result:
         cmd = list(cmd)
         self.calls.append(cmd)
         for prefix in sorted(self.responses, key=len, reverse=True):
@@ -205,6 +205,26 @@ class CoreTest(unittest.TestCase):
         self.assertFalse(c.ok)
         self.assertIn("docker-compose.yaml", c.describe())
         self.assertIn("lock aaaaaaaaaaaa", c.describe())
+
+
+class EnvFileTest(unittest.TestCase):
+    def test_last_occurrence_wins_as_in_compose(self):
+        # finding O9
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, ".env").write_text("MODULES_DISABLED_BY_DEFAULT=a,cybercover_x\nMODULES_DISABLED_BY_DEFAULT=a\n")
+            self.assertEqual(Ops(Path(d), FakeRunner()).env_value("MODULES_DISABLED_BY_DEFAULT"), "a")
+
+    def test_missing_env_is_a_warning_not_a_traceback(self):
+        # finding O10
+        with tempfile.TemporaryDirectory() as d:
+            warnings = Ops(Path(d), FakeRunner()).env_warnings(make_lock())
+        self.assertIn("does not exist", warnings[0])
+
+    def test_containers_of_the_own_project(self):
+        # finding O12
+        ops = Ops(Path("/x"), FakeRunner(), project="artemis-candidate")
+        ops.containers()
+        self.assertIn("label=com.docker.compose.project=artemis-candidate", ops.r.calls[0])
 
 
 class CheckoutCommandTest(unittest.TestCase):
@@ -640,6 +660,62 @@ class UpdateCommandTest(unittest.TestCase):
         self.assertIsInstance(result, OpsError)
 
 
+    def test_retest_keeps_the_previous_lock(self):
+        # finding O2: a tools-only re-test must not make the current lock the "previous" one
+        from unittest import mock
+
+        older = make_lock()
+        older.repos["Artemis"] = Repo("Artemis", "u", "0" * 40)
+        lockmod.save(cli.PREVIOUS_LOCK_PATH, older)
+        self._record_current("older tools")
+        with mock.patch.object(cli.upd, "choose_artemis_commit", return_value=(A, [])), mock.patch.object(
+            cli.upd, "resolve", side_effect=lambda ops, path, rev: {"Artemis-modules-extra": E, "cybercover_incremental": I, "cybercover_reports": R}[path.name]
+        ), mock.patch.object(cli, "pin_artemis_image"):
+            rc, out = quiet(cli.cmd_update, FakeOps(), self.current, self.args())
+        self.assertEqual(rc, 0)
+        self.assertIn("kept", out)
+        self.assertEqual(lockmod.load(cli.PREVIOUS_LOCK_PATH).repos["Artemis"].commit, "0" * 40)
+        self.assertTrue(lockmod.load(cli.LOCK_PATH).tested())
+
+    def test_failed_checkout_leaves_the_lock(self):
+        # finding O5: the lock is written only after the checkouts succeeded
+        ops = FakeOps()
+
+        def fail(repo):
+            raise OpsError("checkout failed")
+
+        ops.check_out = fail
+        ops.checkouts = lambda lock: [Checkout(lock.repos[n], True, self.current.repos[n].commit, "") for n in REPO_NAMES]
+        result, _ = quiet(cli.cmd_update, ops, self.current, self.args())
+        self.assertIsInstance(result, OpsError)
+        self.assertEqual(lockmod.load(cli.LOCK_PATH).repos["Artemis"].commit, A)
+        self.assertFalse(cli.PREVIOUS_LOCK_PATH.exists())
+
+    def test_conflicting_flags_are_refused(self):
+        # finding O11
+        for kw in (dict(cybercover_only=True, artemis="x"), dict(cybercover_only=True, extra="x"),
+                   dict(artemis_only=True, incremental="x"), dict(artemis_only=True, reports="x")):
+            result, _ = quiet(cli.cmd_update, FakeOps(), self.current, self.args(**kw))
+            self.assertIsInstance(result, OpsError, kw)
+        cli.upd.fetch.assert_not_called()
+
+    def test_rollback_prepares_before_switching(self):
+        # finding O5: images are built in the candidate before anything is switched
+        from unittest import mock
+
+        quiet(cli.cmd_update, FakeOps(), self.current, self.args())
+        updated = lockmod.load(cli.LOCK_PATH)
+        ops = FakeOps()
+        order = []
+        ops.check_out = lambda repo: order.append("check_out")
+        ops.checkouts = lambda lock: [Checkout(lock.repos[n], True, updated.repos[n].commit, "") for n in REPO_NAMES]
+        with mock.patch.object(cli, "prepare", side_effect=lambda o, l, strict: order.append(("prepare", strict)) or ["a warning"]):
+            rc, out = quiet(cli.cmd_rollback, ops, updated, argparse.Namespace(yes=True, wait=0))
+        self.assertEqual(rc, 0)
+        self.assertEqual(order[0], ("prepare", False), "a configuration problem warns, it does not block going back")
+        self.assertIn("check_out", order)
+
+
 class ConfigChecksTest(unittest.TestCase):
     CONFIG = 'x = get_config(\n            "MODULES_DISABLED_BY_DEFAULT",\n            default="example,humble",\n        )'
 
@@ -789,48 +865,83 @@ class ExpectedRestartsTest(unittest.TestCase):
             self.assertIn("40 restarts in total", out)
 
 
-class StartupRestartsTest(unittest.TestCase):
+class RestartRulesTest(unittest.TestCase):
+    """The restart rules after the code review of 2026-12-02 (finding O1, O7): a problem only when a container
+    is not stable now (not running, restarted in the last 5 minutes, a fast crash loop); otherwise a warning."""
+
     NOW = ExpectedRestartsTest.NOW
 
-    def status(self, restarts, created_min_ago, started_min_ago, state="running", baseline=None, window=None):
+    def status(self, restarts, created_min_ago, started_min_ago, state="running", baseline=None, window=None,
+               service="karton-system", accepted=None):
         import datetime
         from unittest import mock
 
         lock = make_lock()
-        services = [Service("karton-drupal_scanner", "artemis", lock.artemis_image)]
+        services = [Service(service, "artemis", lock.artemis_image)]
         c = Container(
-            "artemis-karton-drupal_scanner-1", "karton-drupal_scanner", "id", state, restarts, False,
+            f"artemis-{service}-1", service, "id", state, restarts, False,
             self.NOW - datetime.timedelta(minutes=created_min_ago), self.NOW - datetime.timedelta(minutes=started_min_ago),
             cid="c1",
         )
         ops = FakeOps(services=services, images={lock.artemis_image_by_digest: "id"}, containers=[c])
         with mock.patch.object(cli, "utcnow", return_value=self.NOW):
-            return quiet(lambda: cli.report_status(ops, lock, services, baseline=baseline, window=window))
+            return quiet(lambda: cli.report_status(ops, lock, services, baseline=baseline, window=window, accepted=accepted))
 
-    def test_startup_restart_then_stable_is_a_warning(self):
-        rc, out = self.status(1, created_min_ago=40, started_min_ago=36)
+    def baseline(self, counts, minutes_ago, operation=True):
+        import datetime
+
+        return cli.Baseline(counts, self.NOW - datetime.timedelta(minutes=minutes_ago), operation)
+
+    def test_restart_just_now_is_a_problem_with_a_hint(self):
+        rc, out = self.status(2, created_min_ago=4, started_min_ago=1)
+        self.assertEqual(rc, 1)
+        self.assertIn("run ./ops status again in a few minutes", out)
+
+    def test_stable_for_5_minutes_is_a_warning(self):
+        rc, out = self.status(1, created_min_ago=300, started_min_ago=6)
         self.assertEqual(rc, 0)
         self.assertIn("running without restarts since", out)
         self.assertIn("<-- warning", out)
-        self.assertIn("1 restarted earlier and have run without restarts since", out)
+        self.assertIn("1 restarted and have run without restarts since", out)
 
-    def test_startup_restart_just_now_is_a_problem_with_a_hint(self):
-        rc, out = self.status(2, created_min_ago=4, started_min_ago=1)
-        self.assertEqual(rc, 1)
-        self.assertIn("run ./ops status again later", out)
-
-    def test_recent_restart_after_start_up_is_a_problem(self):
-        rc, out = self.status(1, created_min_ago=300, started_min_ago=5)
-        self.assertEqual(rc, 1)
-        self.assertIn("last 5 min ago", out)
-
-    def test_recovered_restart_is_a_warning(self):
-        # the test server on 2026-11-30: karton-system lost Redis for a moment 50 minutes ago (2 restarts in
-        # total, one of them older); running since
+    def test_recovered_restarts_are_a_warning(self):
+        # the test server on 2026-11-30: karton-system lost Redis for a moment 50 minutes ago
         rc, out = self.status(2, created_min_ago=3 * 24 * 60, started_min_ago=50)
         self.assertEqual(rc, 0)
         self.assertIn("restarted (2 restarts in total), last at", out)
-        self.assertIn("<-- warning", out)
+        self.assertIn("repeated restarts: check the logs before approving", out)
+
+    def test_fast_crash_loop_is_a_problem(self):
+        rc, out = self.status(4, created_min_ago=3 * 24 * 60, started_min_ago=6, baseline=self.baseline({"c1": 0}, 12))
+        self.assertEqual(rc, 1)
+        self.assertIn("keeps restarting: 4x since this operation began", out)
+
+    def test_slow_crash_loop_is_a_warning_that_does_not_block(self):
+        # the review's scenario: killed every 20 minutes for days, last start 16 minutes ago
+        accepted = []
+        rc, out = self.status(
+            30, created_min_ago=3 * 24 * 60, started_min_ago=16, service="karton-cybercover-nuclei", accepted=accepted
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("repeated restarts", out)
+        self.assertEqual(len(accepted), 1)
+        self.assertIn("karton-cybercover-nuclei: restarted (30 restarts in total)", accepted[0])
+
+    def test_daily_restart_of_a_scanning_module_is_by_design(self):
+        # Artemis restarts every scanning module after MAX_MODULE_TASK_PROCESSING_TIME__SECONDS (24 h)
+        rc, out = self.status(2, created_min_ago=3 * 24 * 60, started_min_ago=50, service="karton-drupal_scanner")
+        self.assertEqual(rc, 0)
+        self.assertIn("none restarting", out)
+        rc, out = self.status(4, created_min_ago=3 * 24 * 60, started_min_ago=50, service="karton-drupal_scanner")
+        self.assertIn("<-- warning", out, "more than one a day is not by design")
+
+    def test_crash_loop_of_an_old_module_is_never_by_design(self):
+        # round 2: created 10 days ago (budget 10), 6 restarts, 5 of them during this operation
+        rc, out = self.status(
+            6, created_min_ago=10 * 24 * 60, started_min_ago=1, service="karton-drupal_scanner",
+            baseline=self.baseline({"c1": 1}, 10),
+        )
+        self.assertEqual(rc, 1)
 
     def test_old_restarts_are_not_a_problem(self):
         # the test server on 2026-11-30: restarted twice 23 hours ago, running since
@@ -844,14 +955,36 @@ class StartupRestartsTest(unittest.TestCase):
         self.assertIn("running without restarts since", out, "--since 24h shows it again, as a warning")
 
     def test_operation_counts_only_its_own_restarts(self):
-        rc, out = self.status(2, created_min_ago=2 * 24 * 60, started_min_ago=1, baseline={"c1": 2})
+        rc, out = self.status(2, created_min_ago=2 * 24 * 60, started_min_ago=1, baseline=self.baseline({"c1": 2}, 3))
         self.assertEqual(rc, 0, "the two restarts happened before the operation")
         self.assertIn("before this operation", out)
-        rc, out = self.status(3, created_min_ago=2 * 24 * 60, started_min_ago=1, baseline={"c1": 2})
+        rc, out = self.status(3, created_min_ago=2 * 24 * 60, started_min_ago=1, baseline=self.baseline({"c1": 2}, 3))
         self.assertEqual(rc, 1)
-        self.assertIn("restarted 1x", out)
-        rc, out = self.status(1, created_min_ago=2, started_min_ago=1, baseline={})
+        self.assertIn("restarted 1x since this operation began", out)
+        rc, out = self.status(1, created_min_ago=2, started_min_ago=1, baseline=self.baseline({}, 3))
         self.assertEqual(rc, 1, "a container created by the operation counts all its restarts")
+
+    def test_status_counts_from_the_last_operation(self):
+        # finding O7: ops restarted the container on purpose 10 minutes ago (docker restart: StartedAt moves,
+        # RestartCount does not); its 2 restarts of last week are not reported again
+        stored = self.baseline({"c1": 2}, 15, operation=False)
+        rc, out = self.status(2, created_min_ago=7 * 24 * 60, started_min_ago=10, baseline=stored)
+        self.assertEqual(rc, 0)
+        self.assertIn("none restarting", out)
+        self.assertIn("before the last ops operation", out)
+        rc, out = self.status(3, created_min_ago=7 * 24 * 60, started_min_ago=10, baseline=stored)
+        self.assertIn("restarted 1x since the last ops operation", out)
+        self.assertIn("<-- warning", out)
+
+    def test_baseline_is_stored_and_loaded(self):
+        with tempfile.TemporaryDirectory() as d:
+            ops = Ops(Path(d), FakeRunner())
+            self.assertIsNone(cli.load_baseline(ops))
+            cli.save_baseline(ops, self.baseline({"c1": 3}, 5))
+            loaded = cli.load_baseline(ops)
+            self.assertEqual(loaded.counts, {"c1": 3})
+            self.assertFalse(loaded.operation)
+            self.assertEqual(loaded.time, self.baseline({}, 5).time)
 
     def test_parse_duration(self):
         import datetime
@@ -1001,6 +1134,247 @@ class ApplyTest(unittest.TestCase):
     def test_previous_only_on_production(self):
         result, _, _, _, _ = self.run_apply([], role="test", previous=True)
         self.assertIsInstance(result, OpsError)
+
+
+class PrepareTest(unittest.TestCase):
+    def test_not_strict_still_builds_in_the_candidate(self):
+        # finding O3: apply --dev with configuration warnings built from the live (old) checkout
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(cli.upd, "create_candidate", return_value=cli.upd.Candidate(Path(d))), \
+                mock.patch.object(cli.upd, "candidate_ops", side_effect=lambda ops, cand: "candidate"), \
+                mock.patch.object(cli.upd, "remove_candidate"), \
+                mock.patch.object(cli.checks, "candidate_config_problems", return_value=["problem"]), \
+                mock.patch.object(cli, "build_missing_extra_images") as build:
+            ops = FakeOps()
+            ops.ensure_commit = lambda repo: None
+            with mock.patch.object(cli.upd, "candidate_ops", return_value=ops):
+                self.assertEqual(cli.prepare(ops, make_lock(), strict=True), ["problem"])
+                build.assert_not_called()
+                self.assertEqual(cli.prepare(ops, make_lock(), strict=False), ["problem"])
+                build.assert_called_once()
+                self.assertIs(build.call_args.args[0], ops, "built by the candidate's Ops")
+
+    def test_apply_dev_prepares_without_blocking(self):
+        rc, out, ops, start, prepare = ApplyTest().run_apply(["a laptop .env difference"], role="laptop", dev=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(prepare.call_args.kwargs, {"strict": False})
+
+
+class SignalTest(unittest.TestCase):
+    """finding O5: a dropped SSH session (SIGHUP) runs the clean-up; the switch is not interrupted."""
+
+    def test_signals_wait_for_the_critical_section(self):
+        import signal
+        from opslib import sh
+
+        done = []
+        with self.assertRaises(KeyboardInterrupt):
+            with sh.critical("test"):
+                sh._on_signal(signal.SIGINT, None)
+                done.append("finished")
+        self.assertEqual(done, ["finished"])
+        self.assertFalse(sh.in_critical())
+
+    def test_an_error_in_the_critical_section_is_not_hidden_by_a_signal(self):
+        import signal
+        from opslib import sh
+
+        with self.assertRaises(OpsError):
+            with sh.critical("test"):
+                sh._on_signal(signal.SIGTERM, None)
+                raise OpsError("docker restart failed")
+        self.assertFalse(sh._deferred)
+
+    def test_a_push_may_prompt_in_the_critical_section(self):
+        from unittest import mock
+        from opslib import sh
+
+        with mock.patch.object(sh.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as run:
+            with sh.critical("test"):
+                sh.Runner().run(["git", "push"], may_prompt=True)
+            self.assertFalse(run.call_args.kwargs["start_new_session"])
+
+    def test_hangup_is_an_interruption(self):
+        import signal
+        from opslib import sh
+
+        old = signal.getsignal(signal.SIGHUP)
+        try:
+            with self.assertRaises(sh.Interrupted):
+                sh._on_signal(signal.SIGHUP, None)
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN, "a second hang-up does not stop the clean-up")
+        finally:
+            signal.signal(signal.SIGHUP, old)
+
+    def test_commands_in_the_critical_section_get_their_own_session(self):
+        from unittest import mock
+        from opslib import sh
+
+        with mock.patch.object(sh.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as run:
+            sh.Runner().run(["true"])
+            self.assertFalse(run.call_args.kwargs["start_new_session"])
+            with sh.critical("test"):
+                sh.Runner().run(["true"])
+            self.assertTrue(run.call_args.kwargs["start_new_session"])
+
+    def test_output_survives_a_vanished_terminal(self):
+        from unittest import mock
+        from opslib import out
+
+        class Gone(io.StringIO):
+            def write(self, s):
+                raise OSError(5, "Input/output error")
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(out, "_terminal_gone", False):
+            log = Path(d) / "x.log"
+            with out.log_to(log), mock.patch.object(sys, "stdout", Gone()):
+                out.info("first")
+                out.info("second")
+            text = log.read_text()
+        self.assertIn("second", text)
+        self.assertIn("the terminal went away", text)
+
+
+class SwitchTest(unittest.TestCase):
+    """round 2: a failed switch puts the checkouts back; after the switch the way on is ./ops start."""
+
+    def test_failed_switch_puts_the_checkouts_back(self):
+        lock = make_lock()
+        new = lockmod.parse(lock.to_json())
+        new.repos["Artemis"] = Repo("Artemis", "u", "b" * 40)
+        new.repos["cybercover_reports"] = Repo("cybercover_reports", "u", "9" * 40)
+        ops = FakeOps()
+        heads = {n: lock.repos[n].commit for n in REPO_NAMES}
+        ops.checkouts = lambda l: [Checkout(l.repos[n], True, heads[n], "") for n in REPO_NAMES]
+
+        def check_out(repo):
+            if repo.commit == "9" * 40:
+                raise OpsError("checkout failed")
+            heads[repo.name] = repo.commit
+
+        ops.check_out = check_out
+        with redirect_stdout(io.StringIO()), self.assertRaises(OpsError):
+            cli.switch(ops, new)
+        self.assertEqual(heads, {n: lock.repos[n].commit for n in REPO_NAMES}, "Artemis was moved back")
+
+    def test_interrupted_start_after_the_switch_says_start(self):
+        from unittest import mock
+
+        with mock.patch.object(cli, "cmd_start", side_effect=KeyboardInterrupt):
+            with redirect_stdout(io.StringIO()) as out, self.assertRaises(KeyboardInterrupt):
+                cli.start_switched(FakeOps(), make_lock(), ns(), "rollback")
+        self.assertIn("finish with ./ops start (not ./ops rollback again)", out.getvalue())
+
+    def test_prepare_gives_the_latest_tag_back(self):
+        from unittest import mock
+
+        ops = FakeOps(images={"certpl/artemis:latest": "running-id"})
+        ops.ensure_commit = lambda repo: None
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(cli.upd, "create_candidate", return_value=cli.upd.Candidate(Path(d))), \
+                mock.patch.object(cli.upd, "candidate_ops", return_value=ops), \
+                mock.patch.object(cli.upd, "remove_candidate"), \
+                mock.patch.object(cli.checks, "candidate_config_problems", return_value=[]), \
+                mock.patch.object(cli, "build_missing_extra_images", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                cli.prepare(ops, make_lock())
+        self.assertIn(["docker", "tag", "running-id", "certpl/artemis:latest"], ops.r.calls)
+
+
+class AddonTestInterruptTest(unittest.TestCase):
+    def test_interrupted_tests_remove_their_stack(self):
+        # round 2, live: a hang-up during the add-on tests left the test stack running
+        with tempfile.TemporaryDirectory() as d:
+            cand = cli.upd.Candidate(Path(d))
+            script = cand.path("cybercover_incremental") / "tests" / "run_in_docker.sh"
+            script.parent.mkdir(parents=True)
+            script.write_text("#!/bin/sh\nPROJECT=cybercover-incremental-test\n")
+            ops = FakeOps()
+
+            def interrupted(cmd):
+                raise KeyboardInterrupt
+
+            ops.r.responses[(str(script),)] = interrupted
+            with redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+                cli.upd.run_addon_tests(ops, cand, "img")
+        self.assertIn(["docker", "compose", "-p", "cybercover-incremental-test", "down", "-v", "--remove-orphans"], ops.r.calls)
+
+
+class OpLockTest(unittest.TestCase):
+    """finding O4: one ops command at a time; the lock goes with the process."""
+
+    def test_second_command_is_refused_until_the_first_ends(self):
+        from opslib import oplock
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / ".state" / "ops.lock"
+            first = oplock.acquire(path, "update")
+            with self.assertRaises(OpsError) as e:
+                oplock.acquire(path, "start")
+            self.assertIn("./ops update (user", str(e.exception))
+            self.assertIn("tmux attach", str(e.exception))
+            oplock.release(first)
+            oplock.release(oplock.acquire(path, "start"))
+
+    def test_lock_is_released_when_the_process_dies(self):
+        import subprocess
+        from opslib import oplock
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ops.lock"
+            code = (
+                f"import sys, os; sys.path.insert(0, {str(cli.OPS_DIR)!r}); from opslib import oplock; "
+                f"oplock.acquire(__import__('pathlib').Path({str(path)!r}), 'update'); os._exit(0)"
+            )
+            subprocess.run([sys.executable, "-c", code], check=True)
+            oplock.release(oplock.acquire(path, "start"))
+
+    def test_lock_is_handed_over_across_exec(self):
+        import os
+        import subprocess
+        from opslib import oplock
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ops.lock"
+            first = oplock.acquire(path, "apply")
+            oplock.keep_across_exec()
+            env = dict(os.environ)
+            os.environ.pop(oplock.INHERITED_ENV, None)
+            code = (
+                f"import sys; sys.path.insert(0, {str(cli.OPS_DIR)!r}); from pathlib import Path; from opslib import oplock\n"
+                f"oplock.acquire(Path({str(path)!r}), 'apply')\n"
+                "try:\n    oplock._current = None; import os; os.environ.pop(oplock.INHERITED_ENV, None)\n"
+                f"    oplock.acquire(Path({str(path)!r}), 'start')\nexcept Exception as e:\n    print('refused')\n"
+            )
+            res = subprocess.run([sys.executable, "-c", code], env=env, pass_fds=(first.fileno(),),
+                                 capture_output=True, text=True, check=True)
+            self.assertIn("refused", res.stdout, "the handed-over lock still excludes other commands")
+            oplock.release(first)
+
+    def test_unwritable_lock_is_a_clear_error(self):
+        import os
+        from opslib import oplock
+
+        if os.geteuid() == 0:
+            self.skipTest("root can write anywhere")
+        with tempfile.TemporaryDirectory() as d:
+            os.chmod(d, 0o555)
+            try:
+                with self.assertRaises(OpsError) as e:
+                    oplock.acquire(Path(d) / ".state" / "ops.lock", "start")
+                self.assertIn("chgrp -R artemis", str(e.exception))
+            finally:
+                os.chmod(d, 0o755)
+
+    def test_status_and_emergency_stop_are_never_locked(self):
+        from opslib import oplock
+
+        self.assertFalse(oplock.needs_lock("status"))
+        self.assertFalse(oplock.needs_lock("stop", emergency=True))
+        self.assertTrue(oplock.needs_lock("stop"))
+        self.assertTrue(oplock.needs_lock("update"))
 
 
 class ParserTest(unittest.TestCase):
@@ -1197,6 +1571,25 @@ class ApprovalFlowTest(unittest.TestCase):
         moved, _ = apply()
         self.assertTrue(moved)
         self.assertEqual(_git(self.prod, "rev-parse", "HEAD"), newest)
+
+    def test_only_the_subject_marks_an_approval(self):
+        # finding O8: a quoted approval line in another commit's body is not an approval
+        from opslib import approval as appr
+
+        self.assertEqual(self.approve(self.lock)[0], 0)
+        real = _git(self.test, "rev-parse", "HEAD")
+        (self.test / "README.md").write_text("docs")
+        _git(self.test, "add", "README.md")
+        _git(self.test, "commit", "--quiet", "-m", "docs\n\nApproved: Artemis 84896d2b (quoted from the log)")
+        self.assertEqual(appr.approval_commits(self.ops(), self.test, "HEAD", 2), [real])
+
+    def test_accepted_warnings_are_recorded(self):
+        import datetime
+        from opslib import approval as appr
+
+        text = appr.message(self.lock, "t" * 40, datetime.datetime(2026, 12, 2), ["karton-x: restarted 2x"])
+        self.assertIn("Accepted warnings:\n- karton-x: restarted 2x", text)
+        self.assertTrue(text.startswith("Approved:"))
 
     def test_production_refuses_local_changes(self):
         from unittest import mock

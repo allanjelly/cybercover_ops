@@ -131,6 +131,12 @@ Requirements: Linux on an x86_64 processor, Docker with Docker Compose 2.24.4 or
 Takes CERT-Polska's newest Artemis, keeps the Cybercover add-ons as they are. Run it when no scan is
 running; how often is your choice (e.g. weekly).
 
+**Run `update` and `apply` on a server inside `tmux`** (`tmux new -s ops`; after a dropped connection
+`tmux attach -t ops`). Then a dropped SSH session does not stop them. Without `tmux` a dropped session
+stops the command safely: what was prepared is cleaned up, and the switch itself (a few seconds) is always
+finished first. If it stopped **before** "Switching", run the same command again; **after** it, run
+`./ops start` (the log in `logs/` says which; never `rollback` twice, that would go forward again).
+
 1. **Get the newest tools:** `git pull`
 2. **Upgrade:**
 
@@ -193,6 +199,11 @@ server's versions and tools as the new **approved state**. Production installs i
 The order is always the same, whatever changed (Artemis, the add-ons or the tools): `git pull`,
 `./ops update`, check a scan, `./ops approve`. `approve` refuses anything else.
 
+`approve` refuses while the status report shows a problem (e.g. a module restarted minutes ago: wait a
+few minutes and run it again). Restart **warnings** do not block it: `approve` lists them, asks whether
+to approve despite them and writes them into the approval ("Accepted warnings"), so they stay visible
+in the history of the approved states. Repeated restarts deserve a look at `docker logs` first.
+
 ### A5. Installing the approved state on production
 
 After an approval. Run it when no scan is running.
@@ -237,6 +248,11 @@ same on production.
 | `./ops stop --emergency` | For a server that barely responds: stops everything forcibly. |
 
 A reboot restarts everything automatically, at the same versions.
+
+**One command at a time.** Only one `./ops` command that changes something runs on a machine at a time;
+another one (e.g. a developer's `./ops start` during your `./ops update`) is refused with who runs what
+since when. `./ops status` and `./ops stop --emergency` always work. The lock ends with the command,
+however it ends (also a dropped SSH session or a reboot): there is never anything to unlock by hand.
 
 **The Artemis web interface** is not reachable from the internet. From your computer, open a secure
 tunnel to the server (it asks for the server password, then shows nothing and keeps running):
@@ -350,8 +366,10 @@ again with the new tools, which `approve` requires. Production gets the tools wi
 
 | What you see | What it means and what to do |
 |---|---|
-| `status`: a module `restarted ... <-- problem` | It restarted only minutes ago, or keeps restarting. Run `./ops status` again after a while: a single failure (e.g. a moment without the database or Redis) becomes a warning once the module has run 15 minutes without another restart (5 minutes after a restart during start-up); a module that keeps crashing stays a problem. Older restarts are only counted in one summary line. `docker logs --tail=40 <name>` shows why; send it to a developer. Right after `start`, run `./ops status` again in a few minutes: modules that download data at start sometimes need a second try. |
-| `status`: `restarted ..., running without restarts since ... <-- warning` | The module failed once (or needed a second try while everything started) and has run fine since. Nothing to do; if it happens often, `docker logs --tail=40 <name>` shows why. Warnings do not block `approve`. |
+| `status`: a module `restarted ..., last N min ago ... <-- problem` | It restarted less than 5 minutes ago. Run `./ops status` again in a few minutes: once it has run 5 minutes without another restart, it becomes a warning. Right after `start` this is common: modules that download data at start sometimes need a second try. |
+| `status`: a module `keeps restarting ... <-- problem` | A crash loop (3 or more restarts about 5 minutes apart or less). `docker logs --tail=40 <name>` shows why; send it to a developer. |
+| `status`: `restarted ..., running without restarts since ... <-- warning` | The module failed (e.g. a moment without the database or Redis) and has run fine since. Warnings never block; `approve` records them. "repeated restarts" means more than one: look at `docker logs --tail=40 <name>`, a module crashing every half hour also looks like this. By design and not reported: the autoarchiver (once per `AUTOARCHIVER_INTERVAL_SECONDS`) and every scanning module (Artemis restarts it after 24 hours of running). |
+| `./ops ...`: `... is still running on this machine` | Another ops command runs. Wait for it; if it was started in `tmux`, `tmux attach` shows it. |
 | `status`: containers `cannot reach the internet` | Scans reach nothing. Usually Docker's setting `"iptables": false` in `/etc/docker/daemon.json`: remove it, then `./ops stop`, `sudo systemctl restart docker`, `./ops start`. |
 | `update` or `apply`: `tasks are pending` | Scans are running. Try again when they have finished. |
 | `update`: `Tests failed` or `Configuration checks failed` | The new versions do not work with our add-ons or settings. Nothing was changed. Send the output (also in `logs/`) to a developer. |
@@ -375,12 +393,12 @@ prints every command it runs. Every `update`, `rollback`, `approve` and `apply` 
 | `checkout` | all | Checks out the lock's commits (detached HEAD); refuses, changing nothing, on local changes. `--dev`: leaves the add-ons alone. |
 | `build-extra` | all | Builds the Artemis-modules-extra images FROM the pinned Artemis image, verifies the base layers, tags them `cybercover-extra/<service>:a<artemis 12>-e<extra 12>`. `--no-cache`. |
 | `start` | all | Writes the proxy configuration, pulls missing pinned images by digest, `compose up -d --remove-orphans --no-build --pull never`, waits (`--wait`, default 180 s), `status`. `--dev`. |
-| `status` | all | Checkouts and container images against the lock; restarts: of containers that (re)started within `--since` (default 1 h), or, at the end of `start`, `update`, `apply` and `rollback`, those since the command began (a snapshot of Docker's RestartCount, which never resets); autoarchiver restarts once per `AUTOARCHIVER_INTERVAL_SECONDS` by design; a restart is a warning once the container has run without another one for 15 minutes (5 after a restart within 10 minutes of its creation), a problem before; within `--since` only the last restart's time is known, so the count shown is the total. Outbound TLS to github.com from `web`; `/api/analyses`, `/cybercover/posture`, registration of both Cybercover modules. Exit status 1 on a problem. `--dev`. |
+| `status` | all | Checkouts and container images against the lock; restarts (Docker's RestartCount never resets): at the end of `start`, `update`, `apply` and `rollback` those since the command began; otherwise those since the last such command (its starting counts are kept in `.state/restarts.json`) of containers that (re)started within `--since` (default 1 h). Not reported: restarts by design (autoarchiver once per `AUTOARCHIVER_INTERVAL_SECONDS`; scanning modules once per `MAX_MODULE_TASK_PROCESSING_TIME__SECONDS`, 24 h). A problem: not running, the last restart less than 5 minutes ago, or 3+ restarts 5 minutes apart or less on average; every other restart is a warning (collected by `approve`). Outbound TLS to github.com from `web`; `/api/analyses`, `/cybercover/posture`, registration of both Cybercover modules. Exit status 1 on a problem. `--dev`. |
 | `stop` | all | `compose down --remove-orphans` with all profiles, then removes leftover project containers; never `-v`. `--emergency`: `docker update --restart=no` and `docker kill` first. |
 | `update` | test, laptop | See below. `--artemis-only`, `--cybercover-only`, `--artemis/--extra/--incremental/--reports <commit or branch>`, `--refresh` (re-pull third-party images), `--no-cache`, `--skip-tests` (laptop: an untested Artemis to work with; test: exceptional, the result cannot be approved), `--yes`, `--wait`. |
-| `rollback` | test, laptop | Swaps `cybercover.lock.json` with `cybercover.lock.previous.json`, checks out, starts. |
-| `approve` | test | Requires: the lock has a passing test record from `update` on this machine, matching its versions and the current tools (a fingerprint of `ops`, `opslib/`, `compose/`); HEAD equals `origin/main`; no other changed tracked file; `status` passes. Commits the lock (an empty commit if unchanged, e.g. approving tools alone) with a message starting `Approved:`, pushes it to `main` and `approved`. `--yes`. |
-| `apply` | production, test; laptop with `--dev` | Production: fast-forwards to `origin/approved` and continues with the downloaded tools; refuses an approved commit without a test record; pending-task check (`--force`); configuration checks (R4.5) and extra-image builds in temporary worktrees; then checkout, restart of changed add-ons, `start`. `--previous`: the approved commit before the current one. `--dev`: from `main`, Artemis and the images only, no pending-task check. |
+| `rollback` | test, laptop | Prepares the previous lock in temporary worktrees (configuration checks only warn; extra images built), then swaps `cybercover.lock.json` with `cybercover.lock.previous.json`, checks out, starts. |
+| `approve` | test | Requires: the lock has a passing test record from `update` on this machine, matching its versions and the current tools (a fingerprint of `ops`, `opslib/`, `compose/`); HEAD equals `origin/main`; no other changed tracked file; `status` passes. Commits the lock (an empty commit if unchanged, e.g. approving tools alone) with a message starting `Approved:`, pushes it to `main` and `approved`. Restart warnings of the status report are listed, confirmed and recorded in the commit message ("Accepted warnings"). `--yes`. |
+| `apply` | production, test; laptop with `--dev` | Production: fast-forwards to `origin/approved` and continues with the downloaded tools; refuses an approved commit without a test record; pending-task check (`--force`); configuration checks (R4.5) and extra-image builds in temporary worktrees; then checkout, restart of changed add-ons, `start`. `--previous`: the approved commit before the current one. `--dev`: from `main`, Artemis and the images only (configuration checks only warn), no pending-task check. |
 | `prune` | all | Removes `certpl/artemis:<commit>` and `cybercover-extra/*` images of none of: the current lock, `cybercover.lock.previous.json`, the newest earlier lock in this repository's history with other images. `--yes`. |
 | `pin` | laptop | Writes the lock from the current checkouts (local experiments only; never committed). |
 
@@ -403,9 +421,16 @@ prints every command it runs. Every `update`, `rollback`, `approve` and `apply` 
    the candidate commits and the Artemis commits touching the internals the add-ons use, changes
    nothing and exits 1;
 6. prints the summary (commit logs, image digests, `env.example` diff) and asks;
-7. checks the pending tasks again, saves `cybercover.lock.previous.json`, writes the lock with its test
-   record, checks out, restarts the containers of add-ons whose commit changed (their code is mounted
-   and loaded at start), and runs `start`.
+7. checks the pending tasks again; checks out, restarts the containers of add-ons whose commit changed
+   (their code is mounted and loaded at start), then writes the lock with its test record and saves
+   `cybercover.lock.previous.json` (not when only the test record changed, e.g. after a tools change:
+   rollback still goes back to the versions before); runs `start`.
+
+Every command that changes something takes the lock `.state/ops.lock` (flock, released with the process).
+SIGHUP and SIGTERM are handled like Ctrl+C, so the clean-up runs (candidate worktrees, the `latest` tag
+of the running Artemis image). The switch (checkouts, add-on restarts, lock files), production's move to
+the approved commit and publishing an approval are not interrupted: signals wait until they are done, and
+their commands run in their own session.
 
 ### Branches of this repository
 
@@ -436,7 +461,7 @@ Artemis/                      Artemis checkout (docker-compose.yaml, .env)
     ├── cybercover.lock.json  the version set
     ├── compose/proxy.yaml    added to every compose command: the HTTPS proxy, ports 5000/5001 on 127.0.0.1
     ├── local.conf            per machine, not tracked (local.conf.example): role, HTTPS access
-    ├── cybercover.lock.previous.json, logs/, .candidate/, .generated/   per machine, not tracked
+    ├── cybercover.lock.previous.json, logs/, .candidate/, .generated/, .state/   per machine, not tracked
 ```
 
 This repository must never contain a `docker-compose.yml` in its root: Artemis' scripts include every

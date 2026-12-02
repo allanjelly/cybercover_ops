@@ -11,3 +11,6 @@ local.conf
 cybercover.lock.previous.json
 .candidate/
 logs/
+
+# Per machine: the ops command lock and the restart counts of the last operation.
+.state/

@@ -2,6 +2,7 @@
 summary. The tests of R4 are not part of this stage; `update` says so instead of running them."""
 
 import json
+import re
 import shutil
 import urllib.error
 import urllib.request
@@ -198,6 +199,21 @@ WATCHED_ARTEMIS_PATHS = [
 ]
 
 
+def remove_test_stack(ops: Ops, script: Path) -> None:
+    """Remove the throwaway containers and volumes of an add-on's test stack (PROJECT= in its script)."""
+    m = re.search(r"^PROJECT=([A-Za-z0-9_.-]+)", script.read_text(), re.M)
+    if m:
+        project = m.group(1)
+        info(f"Removing the test containers ({project}) ...")
+        # The test container of `compose run` may still be running; down cannot remove its network then.
+        ids = ops.r.run(
+            ["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={project}"], check=False, timeout=60
+        ).stdout.split()
+        if ids:
+            ops.r.run(["docker", "rm", "-f", *ids], check=False, timeout=300)
+        ops.r.run(["docker", "compose", "-p", project, "down", "-v", "--remove-orphans"], check=False, timeout=300)
+
+
 def run_addon_tests(ops: Ops, cand: Candidate, image: str) -> List[str]:
     """Both add-ons' suites (tests/run_in_docker.sh, throwaway containers) on the candidate's code and image."""
     failures = []
@@ -207,9 +223,15 @@ def run_addon_tests(ops: Ops, cand: Candidate, image: str) -> List[str]:
             failures.append(f"{name}: no tests/run_in_docker.sh in the candidate")
             continue
         info(f"Testing {name} on {image} ...")
-        res = ops.r.run(
-            [str(script)], cwd=str(cand.path(name)), env={"ARTEMIS_BUILD_IMAGE": image}, capture=False, check=False, timeout=1800
-        )
+        try:
+            res = ops.r.run(
+                [str(script)], cwd=str(cand.path(name)), env={"ARTEMIS_BUILD_IMAGE": image}, capture=False, check=False,
+                timeout=1800,
+            )
+        except BaseException:
+            # Interrupted (or timed out): the script is killed before its own clean-up (trap ... EXIT) runs.
+            remove_test_stack(ops, script)
+            raise
         if res.returncode:
             failures.append(f"{name}: tests failed (exit status {res.returncode}; output above)")
         else:

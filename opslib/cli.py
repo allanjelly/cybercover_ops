@@ -2,6 +2,8 @@
 
 import argparse
 import datetime
+import json
+import math
 import os
 import re
 import socket
@@ -18,9 +20,10 @@ from . import machine
 from . import update as upd
 from .out import info, log_to, warn
 from . import out
-from .core import ARTEMIS_LATEST, EXITS_BY_DESIGN, OUTBOUND_SERVICE, Checkout, Ops, addon
+from .core import ARTEMIS_LATEST, EXITS_BY_DESIGN, OUTBOUND_SERVICE, Checkout, Ops, addon, is_scanning_module
 from .lock import ADDON_REPOS, CORE_REPOS, REPO_NAMES, Lock, Repo
-from .sh import OpsError, Runner
+from . import oplock
+from .sh import Interrupted, OpsError, Runner, critical, install_signal_handlers
 
 OPS_DIR = Path(__file__).resolve().parent.parent
 LOCK_PATH = OPS_DIR / "cybercover.lock.json"
@@ -31,17 +34,22 @@ LOG_DIR = OPS_DIR / "logs"  # one file per update, rollback, approve and apply
 CONTINUED_ENV = "CYBERCOVER_OPS_CONTINUED"  # set when production apply continues with downloaded tools
 DEFAULT_WAIT = 180
 PROGRESS_EVERY = 30  # seconds between messages while start waits
-# Restarts within this time after a container was created count as start-up restarts (e.g. a module
-# cloning data from GitHub that times out while 60 containers start); after STABLE_AFTER without one
-# they are only a warning. Docker never resets RestartCount, so without this they would stay a problem.
-STARTUP_WINDOW = datetime.timedelta(minutes=10)
+# Restart rules (requirements R3.5, revised after the code review of 2026-12-02). Docker's RestartCount only
+# grows, and several services restart by design (core.EXITS_BY_DESIGN, core.MODULE_RUN_LIMIT), so a restart
+# is a problem only when the container is not stable now:
+# - not running, or restarted less than STABLE_AFTER ago (check again later);
+# - FAST_LOOP_RESTARTS or more restarts at FAST_LOOP_INTERVAL or less apart on average (a crash loop).
+# Every other restart is a warning; it never blocks, but `approve` lists the warnings and records them in
+# the approval commit.
 STABLE_AFTER = datetime.timedelta(minutes=5)
-# A restart after start-up (e.g. a lost connection to Redis) is only a warning once the container has run
-# this long without another one; a crash loop never does.
-RECOVERED_AFTER = datetime.timedelta(minutes=15)
-# Docker's RestartCount only grows. An operation (start, update, apply, rollback) reports the restarts since
-# it began; a plain `status` those of containers that (re)started within this window (--since).
+FAST_LOOP_RESTARTS = 3
+FAST_LOOP_INTERVAL = datetime.timedelta(minutes=5)  # 3 restarts within 15 minutes
+# An operation (start, update, apply, rollback) reports the restarts since it began and stores its starting
+# counts; a plain `status` reports the restarts since then, of containers that (re)started within this
+# window (--since).
 DEFAULT_WINDOW = "1h"
+RESTARTS_STATE = "restarts.json"
+OPS_LOCK = "ops.lock"
 
 
 def utcnow() -> datetime.datetime:
@@ -247,6 +255,7 @@ def cmd_start(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
         capture=False,
         timeout=1800,
     )
+    save_baseline(ops, baseline)  # a later plain `status` reports the restarts since this operation began
     if args.wait:
         wait(args.wait)
     return report_status(ops, lock, services, args.dev, baseline=baseline)
@@ -262,19 +271,22 @@ def wait(seconds: int) -> None:
             left -= step
             if left:
                 info(f"  {left}s left")
+    except Interrupted:
+        raise
     except KeyboardInterrupt:
         info("  skipped")
 
 
-def classify_restarts(c, now: datetime.datetime) -> str:
-    """"recovered": running without a restart since long enough (STABLE_AFTER after restarts during
-    start-up, RECOVERED_AFTER after others); "recent": the last restart is too recent to tell a single
-    failure (e.g. a lost Redis connection) from a crash loop; "restarting": not running or unknown."""
+def classify_restarts(c, restarts: int, since: datetime.datetime, now: datetime.datetime) -> str:
+    """For a container with `restarts` restarts since `since`: "restarting" (not running), "recent" (the
+    last one less than STABLE_AFTER ago), "loop" (a fast crash loop), "repeated" or "once" (warnings)."""
     if c.created is None or c.started is None or c.status != "running":
         return "restarting"
-    during_startup = c.started - c.created <= STARTUP_WINDOW
-    needed = STABLE_AFTER if during_startup else RECOVERED_AFTER
-    return "recovered" if now - c.started >= needed else "recent"
+    if now - c.started < STABLE_AFTER:
+        return "recent"
+    if restarts >= FAST_LOOP_RESTARTS and c.started - since <= FAST_LOOP_INTERVAL * restarts:
+        return "loop"
+    return "repeated" if restarts >= 2 else "once"
 
 
 def api_check(ops: Ops) -> List[str]:
@@ -298,18 +310,80 @@ def parse_duration(text: str) -> datetime.timedelta:
     return datetime.timedelta(**{unit: int(m.group(1))})
 
 
-def restart_baseline(ops: Ops) -> Dict[str, int]:
+class Baseline:
+    """Restart counts by container id at a moment: the beginning of the running operation (operation=True)
+    or of the last one, as stored on this machine (for a plain `status`)."""
+
+    def __init__(self, counts: Dict[str, int], time: datetime.datetime, operation: bool = True) -> None:
+        self.counts = counts
+        self.time = time
+        self.operation = operation
+
+    def since(self, c) -> datetime.datetime:
+        """From when the restarts of c are counted."""
+        if c.cid in self.counts and c.created is not None:
+            return max(self.time, c.created)
+        return c.created or self.time
+
+
+def restart_baseline(ops: Ops) -> Baseline:
     """The restart count of every container now, so that an operation reports only its own restarts."""
-    return {c.cid: c.restart_count for c in ops.containers() if c.cid}
+    return Baseline({c.cid: c.restart_count for c in ops.containers() if c.cid}, utcnow())
 
 
-def new_restarts(c, now: datetime.datetime, baseline: Optional[Dict[str, int]], window: datetime.timedelta) -> int:
-    """Restarts that belong to this report: since the baseline, or within the window."""
-    if baseline is not None:
-        return max(0, c.restart_count - baseline.get(c.cid, 0))  # a new container was not in the baseline
+def save_baseline(ops: Ops, baseline: Baseline) -> None:
+    path = ops.state_path(RESTARTS_STATE)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"time": baseline.time.isoformat(), "counts": baseline.counts}))
+    except OSError as e:
+        warn(f"could not store the restart counts in {path}: {e}")
+
+
+def load_baseline(ops: Ops) -> Optional[Baseline]:
+    """The counts stored by the last operation on this machine (None if there was none)."""
+    try:
+        data = json.loads(ops.state_path(RESTARTS_STATE).read_text())
+        return Baseline(
+            {str(k): int(v) for k, v in data["counts"].items()},
+            datetime.datetime.fromisoformat(data["time"]),
+            operation=False,
+        )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def new_restarts(c, now: datetime.datetime, baseline: Optional[Baseline], window: datetime.timedelta) -> int:
+    """Restarts that belong to this report: since the operation began; for a plain status, since the last
+    operation (or in total) and only if the container (re)started within the window."""
+    if baseline is not None and baseline.operation:
+        return max(0, c.restart_count - baseline.counts.get(c.cid, 0))  # a new container was not in it
     if c.started is not None and now - c.started > window:
         return 0  # running without a restart for longer than the window
+    if baseline is not None:
+        return max(0, c.restart_count - baseline.counts.get(c.cid, 0))
     return c.restart_count
+
+
+def module_restarts_by_design(ops: Ops, c, restarts: int, since: datetime.datetime, now: datetime.datetime) -> bool:
+    """A scanning module's restarts are by design (MODULE_RUN_LIMIT) if there is at most one per run limit
+    in the counted period and in the container's life, and it has run stably since the last one: a crash
+    loop that is still going on is never hidden."""
+    if not is_scanning_module(c.service) or not restarts or c.created is None or c.started is None:
+        return False
+    if c.status != "running" or now - c.started < STABLE_AFTER:
+        return False
+    limit = ops.module_run_limit()
+    in_period = math.ceil((c.started - since).total_seconds() / limit)
+    return restarts <= in_period and c.restart_count <= ops.allowed_restarts(c, now)
+
+
+def describe_count(c, restarts: int, baseline: Optional[Baseline]) -> str:
+    if baseline is None:
+        return f"({c.restart_count} restarts in total)"
+    if baseline.operation:
+        return f"{restarts}x since this operation began"
+    return f"{restarts}x since the last ops operation ({baseline.time.astimezone().strftime('%Y-%m-%d %H:%M')})"
 
 
 def report_status(
@@ -317,11 +391,15 @@ def report_status(
     lock: Lock,
     services=None,
     dev: bool = False,
-    baseline: Optional[Dict[str, int]] = None,
+    baseline: Optional[Baseline] = None,
     window: Optional[datetime.timedelta] = None,
+    accepted: Optional[List[str]] = None,
 ) -> int:
+    """accepted: if given, collects the restart warnings (for the approval commit)."""
     services = services if services is not None else ops.services(lock)
     window = window if window is not None else parse_duration(DEFAULT_WINDOW)
+    if baseline is None:
+        baseline = load_baseline(ops)
     failures = 0
     info(f"Machine: {ops.role}")
     info(f"Proxy: {describe_proxy(ops)}")
@@ -353,34 +431,48 @@ def report_status(
         if c.status != "running":
             notes.append(f"status {c.status}")
         recent = new_restarts(c, now, baseline, window)
-        by_design = c.service in EXITS_BY_DESIGN and (c.restart_count <= ops.allowed_restarts(c, now) or recent <= 1)
+        since = baseline.since(c) if baseline is not None else (c.created or now)
+        if c.service in EXITS_BY_DESIGN:
+            by_design = c.restart_count <= ops.allowed_restarts(c, now) or recent <= 1
+        else:
+            by_design = module_restarts_by_design(ops, c, recent, since, now)
         if recent and not by_design:
-            kind = classify_restarts(c, now)
-            # Within a window only the last restart's time is known, not how many fell into it.
-            count = f"{recent}x" if baseline is not None else f"({c.restart_count} restarts in total)"
+            kind = classify_restarts(c, recent, since, now)
+            count = describe_count(c, recent, baseline)
             at = c.started.astimezone().strftime("%Y-%m-%d %H:%M") if c.started else "?"
-            if kind == "recovered" and not notes:
+            logs = f"docker logs --tail=40 {c.name}"
+            if kind in ("once", "repeated") and not notes:
                 warnings += 1
-                info(
-                    f"  {svc.name}: restarted {count}, last at {at}, running without restarts since "
-                    f"(docker logs --tail=40 {c.name})   <-- warning"
-                )
+                line = f"{svc.name}: restarted {count}, last at {at}, running without restarts since"
+                if kind == "repeated":
+                    line += "; repeated restarts: check the logs before approving"
+                if accepted is not None:
+                    accepted.append(line)
+                info(f"  {line} ({logs})   <-- warning")
                 continue
             if kind == "recent":
                 minutes = int((now - c.started).total_seconds() // 60)
                 notes.append(
-                    f"restarted {count}, last {minutes} min ago; run ./ops status again later: if it keeps running, "
-                    f"this becomes a warning (docker logs --tail=40 {c.name})"
+                    f"restarted {count}, last {minutes} min ago; run ./ops status again in a few minutes: if it "
+                    f"keeps running, this becomes a warning ({logs})"
                 )
+            elif kind == "loop":
+                every = max(1, int((c.started - since).total_seconds() // 60 // recent))
+                notes.append(f"keeps restarting: {count}, about every {every} min ({logs})")
             else:
-                notes.append(f"restarted {count} (docker logs --tail=40 {c.name})")
-        elif c.restart_count > recent and c.service not in EXITS_BY_DESIGN:
+                notes.append(f"restarted {count} ({logs})")
+        elif c.restart_count > recent and not by_design and c.service not in EXITS_BY_DESIGN:
             earlier += 1
         if notes:
             failures += 1
             info(f"  {svc.name}: " + "; ".join(notes) + "   <-- problem")
     if earlier:
-        when = "before this operation" if baseline is not None else f"only longer ago than {window}"
+        if baseline is None:
+            when = f"only longer ago than {window}"
+        elif baseline.operation:
+            when = "before this operation"
+        else:
+            when = f"before the last ops operation or longer ago than {window}"
         info(f"  ({earlier} containers restarted {when}; not counted. ./ops status --since 24h shows them)")
     known = {s.name for s in services}
     for c in containers:
@@ -414,7 +506,7 @@ def report_status(
         info("If this followed an update, `./ops stop` and a rollback to the previous lock are the safe way back.")
         return 1
     if warnings:
-        info(f"OK: {ok} services at the lock; {warnings} restarted earlier and have run without restarts since.")
+        info(f"OK: {ok} services at the lock; {warnings} restarted and have run without restarts since (warnings above).")
     else:
         info(f"OK: {ok} services at the lock, none restarting.")
     return 0
@@ -430,7 +522,7 @@ def cmd_status(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
 
 
 def project_container_ids(ops: Ops, running_only: bool = False) -> List[str]:
-    cmd = ["docker", "ps", "-q" if running_only else "-aq", "--filter", "label=com.docker.compose.project=artemis"]
+    cmd = ["docker", "ps", "-q" if running_only else "-aq", "--filter", f"label=com.docker.compose.project={ops.project}"]
     return ops.r.run(cmd, timeout=60).stdout.split()
 
 
@@ -468,7 +560,7 @@ def cmd_stop(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
 # --- update / rollback / apply -------------------------------------------------------------------
 
 
-def start_args(wait: int, baseline: Optional[Dict[str, int]] = None) -> argparse.Namespace:
+def start_args(wait: int, baseline: Optional[Baseline] = None) -> argparse.Namespace:
     return argparse.Namespace(dev=False, wait=wait, baseline=baseline)
 
 
@@ -498,7 +590,10 @@ def confirm(question: str, yes: bool) -> bool:
         return True
     if not sys.stdin.isatty():
         raise OpsError("Confirmation needed: run it in a terminal or pass --yes")
-    answer = input(f"{question} [y/N] ").strip().lower()
+    try:
+        answer = input(f"{question} [y/N] ").strip().lower()
+    except EOFError:  # the terminal went away
+        answer = ""
     out.record(f"{question} {answer!r}")
     return answer in ("y", "yes", "t", "tak")
 
@@ -517,6 +612,49 @@ def check_out_and_restart_addons(ops: Ops, lock: Lock) -> None:
     if names:
         info(f"Restarting {len(names)} containers to load the new add-on code: {', '.join(names)}")
         ops.r.run(["docker", "restart", *names], timeout=600)
+
+
+def switch(ops: Ops, lock: Lock, dev: bool = False) -> None:
+    """Check out the lock (with --dev the core repositories only) and restart the add-ons whose code moved.
+    If that fails half-way, the checkouts and add-on containers are put back where they were, so that the
+    machine matches its unchanged lock file."""
+    before = {c.repo.name: c.head for c in ops.checkouts(lock)}
+    try:
+        if dev:
+            cmd_checkout(ops, lock, argparse.Namespace(dev=True))
+        else:
+            check_out_and_restart_addons(ops, lock)
+    except Exception:
+        back = Lock(
+            {n: Repo(n, lock.repos[n].url, before.get(n) or lock.repos[n].commit) for n in REPO_NAMES},
+            lock.artemis_image_digest,
+            lock.images,
+        )
+        warn("The switch failed; putting the checkouts back where they were ...")
+        try:
+            if dev:
+                cmd_checkout(ops, back, argparse.Namespace(dev=True))
+            else:
+                check_out_and_restart_addons(ops, back)
+        except Exception as e:  # noqa: BLE001 - the first error is the one to report
+            warn(f"Putting them back failed too ({e}); run ./ops checkout and ./ops start.")
+        raise
+
+
+def start_switched(ops: Ops, lock: Lock, args: argparse.Namespace, command: str) -> int:
+    """`start` after a switch: if it is interrupted or fails, the machine is already at the new version set,
+    so the way on is ./ops start, not the same command again (a second rollback would roll forward)."""
+    hint = (
+        f"The switch to the new version set was done before this; finish with ./ops start "
+        f"(not ./ops {command} again)."
+    )
+    try:
+        return cmd_start(ops, lock, args)
+    except KeyboardInterrupt:
+        info(hint)
+        raise
+    except OpsError as e:
+        raise OpsError(f"{e}\n{hint}") from None
 
 
 def build_missing_extra_images(ops: Ops, lock: Lock, services, no_cache: bool = False) -> None:
@@ -541,6 +679,10 @@ def logged(kind: str, fn, *args) -> int:
 
 
 def cmd_update(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
+    if args.cybercover_only and (args.artemis or args.extra):
+        raise OpsError("--cybercover-only keeps Artemis and Artemis-modules-extra at the lock: drop --artemis/--extra")
+    if args.artemis_only and (args.incremental or args.reports):
+        raise OpsError("--artemis-only keeps the Cybercover add-ons at the lock: drop --incremental/--reports")
     return logged("update", run_update, ops, current, args)
 
 
@@ -624,12 +766,18 @@ def run_update(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
             return 1
 
         refuse_if_pending(ops, "update runs")
-        lockmod.save(PREVIOUS_LOCK_PATH, current)
-        lockmod.save(LOCK_PATH, draft)
-        applied = True
-        info(f"Wrote {LOCK_PATH.name}; the previous lock is in {PREVIOUS_LOCK_PATH.name} (./ops rollback)")
-        check_out_and_restart_addons(ops, draft)
-        rc = cmd_start(ops, draft, start_args(args.wait, baseline))
+        with critical("the switch to the new version set"):
+            switch(ops, draft)
+            if same_version_set(current, draft):
+                # Only re-tested (e.g. the tools changed): the previous lock stays what rollback goes back to.
+                lockmod.save(LOCK_PATH, draft)
+                info(f"Wrote {LOCK_PATH.name} (the same versions, newly tested); {PREVIOUS_LOCK_PATH.name} kept")
+            else:
+                lockmod.save(PREVIOUS_LOCK_PATH, current)
+                lockmod.save(LOCK_PATH, draft)
+                info(f"Wrote {LOCK_PATH.name}; the previous lock is in {PREVIOUS_LOCK_PATH.name} (./ops rollback)")
+            applied = True
+        rc = start_switched(ops, draft, start_args(args.wait, baseline), "update")
     finally:
         upd.remove_candidate(ops, cand)
         if not applied:
@@ -641,6 +789,11 @@ def run_update(ops: Ops, current: Lock, args: argparse.Namespace) -> int:
         "Next: check a full and an incremental scan; then ./ops approve publishes this state for production."
     )
     return rc
+
+
+def same_version_set(a: Lock, b: Lock) -> bool:
+    """The same commits and images: what runs does not change (only the test record may)."""
+    return a.versions() == b.versions() and a.images == b.images
 
 
 def candidate_failed(ops: Ops, current: Lock, draft: Lock, title: str, problems: List[str]) -> int:
@@ -674,40 +827,52 @@ def run_rollback(ops: Ops, current: Lock, previous: Lock, args: argparse.Namespa
     if not confirm("Roll back to this lock?", args.yes):
         info("Not rolled back; nothing was changed.")
         return 1
-    check_out_and_restart_addons(ops, previous)
-    lockmod.save(PREVIOUS_LOCK_PATH, current)  # swapped, so a second rollback undoes the first
-    lockmod.save(LOCK_PATH, previous)
-    build_missing_extra_images(ops, previous, ops.services(previous))
-    rc = cmd_start(ops, previous, start_args(args.wait, baseline))
+    info("Preparing everything while the platform keeps running ...")
+    # Going back must not be blocked by a check: the previous lock ran on this machine before.
+    for problem in prepare(ops, previous, strict=False):
+        warn(f"configuration: {problem}")
+    info("Switching ...")
+    with critical("the rollback switch"):
+        switch(ops, previous)
+        lockmod.save(PREVIOUS_LOCK_PATH, current)  # swapped, so a second rollback undoes the first
+        lockmod.save(LOCK_PATH, previous)
+    rc = start_switched(ops, previous, start_args(args.wait, baseline), "rollback")
     info("The version set is back at the previous one; ./ops approve publishes it if production should follow.")
     return rc
 
 
-def prepare(ops: Ops, lock: Lock) -> List[str]:
+def prepare(ops: Ops, lock: Lock, strict: bool = True) -> List[str]:
     """Everything a switch to `lock` needs, done while the platform keeps running, in temporary
     worktrees: the missing commits, the configuration checks of this machine's .env (R4.5), the pinned
-    images and the extra images. Returns the configuration problems (then nothing was downloaded)."""
+    images and the extra images (always built from the lock's commits, never from the live checkout).
+    Returns the configuration problems; when strict and there are any, nothing was downloaded."""
     for name in REPO_NAMES:
         ops.ensure_commit(lock.repos[name])
+    # The build tags the lock's Artemis image `latest`; the running platform's image gets the tag back
+    # afterwards, also when preparing fails or is interrupted (start tags it again after the switch).
+    running = ops.image_id(ARTEMIS_LATEST)
     cand = upd.create_candidate(ops, CANDIDATE_DIR, lock)
     try:
         cops = upd.candidate_ops(ops, cand)
         services = cops.services(lock)
         problems = checks.candidate_config_problems(ops, cand.artemis, services)
-        if problems:
+        if problems and strict:
             return problems
         build_missing_extra_images(cops, lock, services)
         for svc in services:
             if svc.kind == "build":  # the temporary compose names; the images keep their lock tags
                 ops.r.run(["docker", "rmi", cops.compose_image_name(svc.name)], check=False)
-        return []
+        return problems
     finally:
         upd.remove_candidate(ops, cand)
+        if running:
+            ops.r.run(["docker", "tag", running, ARTEMIS_LATEST], check=False)
 
 
 def reexec() -> None:
     """Continue with the tools just downloaded (production apply): the new version of ./ops itself."""
     os.environ[CONTINUED_ENV] = "1"
+    oplock.keep_across_exec()
     sys.stdout.flush()
     sys.stderr.flush()
     os.execv(sys.executable, [sys.executable, str(OPS_DIR / "ops"), *sys.argv[1:]])
@@ -745,7 +910,8 @@ def move_to_approved(ops: Ops, args: argparse.Namespace) -> bool:
             appr.move_to(ops, repo, target, follow_branch=True)  # also leaves a state set by --previous
             return False
         info(f"Newest approved state: {target[:12]}")
-    appr.move_to(ops, repo, target, follow_branch=follow)
+    with critical("moving the tools to the approved state"):
+        appr.move_to(ops, repo, target, follow_branch=follow)
     return True
 
 
@@ -787,27 +953,22 @@ def run_apply(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
         refuse_if_pending(ops, "apply runs")
 
     info("Preparing everything while the platform keeps running ...")
-    problems = prepare(ops, lock)
-    if problems:
-        title = "Configuration checks (this machine's .env against these versions):"
-        if not args.dev:
-            info(title.replace(":", " failed:"))
-            for problem in problems:
-                info(f"  {problem}")
-            info("Nothing was changed. Fix .env and run ./ops apply again.")
-            return 1
+    # A laptop's .env is often incomplete: there the checks only warn, and everything is still built.
+    problems = prepare(ops, lock, strict=not args.dev)
+    if problems and not args.dev:
+        info("Configuration checks (this machine's .env against these versions) failed:")
         for problem in problems:
-            warn(f"configuration: {problem}")
-        build_missing_extra_images(ops, lock, ops.services(lock))
-    else:
-        info("Configuration checks: passed; images ready")
+            info(f"  {problem}")
+        info("Nothing was changed. Fix .env and run ./ops apply again.")
+        return 1
+    for problem in problems:
+        warn(f"configuration: {problem}")
+    info("Images ready" if problems else "Configuration checks: passed; images ready")
 
     info("Switching ...")
-    if args.dev:
-        cmd_checkout(ops, lock, argparse.Namespace(dev=True))
-    else:
-        check_out_and_restart_addons(ops, lock)
-    return cmd_start(ops, lock, argparse.Namespace(dev=args.dev, wait=args.wait, baseline=baseline))
+    with critical("the switch to the version set"):
+        switch(ops, lock, dev=args.dev)
+    return start_switched(ops, lock, argparse.Namespace(dev=args.dev, wait=args.wait, baseline=baseline), "apply")
 
 
 # --- approve -------------------------------------------------------------------------------------
@@ -847,18 +1008,26 @@ def run_approve(ops: Ops, lock: Lock, args: argparse.Namespace) -> int:
         return 1
 
     info("Checking that the server runs exactly this version set ...")
-    if report_status(ops, lock) != 0:
+    accepted: List[str] = []
+    if report_status(ops, lock, accepted=accepted) != 0:
         info("Not approved: the status report shows problems.")
         return 1
     approved_head = appr.rev(ops, repo, f"origin/{appr.APPROVED}")
     if approved_head == head and LOCK_PATH.name not in appr.changed_files(ops, repo):
         info("Nothing new to approve: this state is already the approved one.")
         return 0
-    if not confirm("Approve this state for production?", args.yes):
+    question = "Approve this state for production?"
+    if accepted:
+        info("Restart warnings; they are recorded in the approval, so production sees them:")
+        for line in accepted:
+            info(f"  {line}")
+        question = "Approve this state for production despite these restart warnings?"
+    if not confirm(question, args.yes):
         info("Not approved.")
         return 1
-    text = appr.message(lock, head or "", utcnow())
-    commit = appr.commit_and_publish(ops, repo, LOCK_PATH.name, text)
+    text = appr.message(lock, head or "", utcnow(), accepted)
+    with critical("publishing the approval"):
+        commit = appr.commit_and_publish(ops, repo, LOCK_PATH.name, text)
     info(f"Approved and published: {commit[:12]}. Production installs it with ./ops apply.")
     return 0
 
@@ -988,12 +1157,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None, runner: Optional[Runner] = None) -> int:
     args = build_parser().parse_args(argv)
+    held = None
+    if runner is None:
+        install_signal_handlers()  # a dropped SSH session is handled like Ctrl+C: the clean-up runs
     try:
         ops = Ops(OPS_DIR.parent, runner or Runner(verbose=args.verbose), proxy=proxymod.load(LOCAL_CONF))
         ops.role, explicit = machine.load_role(LOCAL_CONF)
         if not explicit and args.command in machine.ALLOWED:
             info(f"No role set in local.conf ([machine] role): this machine counts as a {ops.role}.")
         machine.check_allowed(args.command, ops.role)
+        if runner is None and oplock.needs_lock(args.command, getattr(args, "emergency", False)):
+            held = oplock.acquire(ops.state_path(OPS_LOCK), args.command)
         if args.command == "pin":
             current = lockmod.load(LOCK_PATH) if LOCK_PATH.exists() else None
             return cmd_pin(ops, current, args)
@@ -1013,8 +1187,13 @@ def main(argv: Optional[List[str]] = None, runner: Optional[Runner] = None) -> i
         }[args.command]
         return handler(ops, lock, args)
     except OpsError as e:
-        print(f"ERROR: {e}", file=sys.stderr)
+        out.to_terminal(f"ERROR: {e}", sys.stderr)
         return 2
+    except Interrupted as e:
+        out.to_terminal(f"Interrupted ({e})", sys.stderr)
+        return 128 + e.signum
     except KeyboardInterrupt:
-        print("Interrupted", file=sys.stderr)
+        out.to_terminal("Interrupted", sys.stderr)
         return 130
+    finally:
+        oplock.release(held)

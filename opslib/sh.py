@@ -2,10 +2,12 @@
 
 import os
 import shlex
+import signal
 import subprocess
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Mapping, Optional, Sequence
+from typing import Iterator, List, Mapping, Optional, Sequence
 
 from . import out
 
@@ -17,6 +19,70 @@ DEFAULT_STREAM_TIMEOUT = 3600.0  # long commands whose output goes to the termin
 
 class OpsError(Exception):
     """An error that is reported to the administrator without a traceback."""
+
+
+class Interrupted(KeyboardInterrupt):
+    """SIGHUP (the SSH session or terminal went away) or SIGTERM: handled like Ctrl+C, so that the
+    clean-up in `finally` blocks runs. Python's default for these signals ends the process at once."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signal.Signals(signum).name)
+        self.signum = signum
+
+
+# --- signals and the critical section ------------------------------------------------------------
+
+_HANDLED = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
+_critical = 0
+_deferred: List[int] = []
+
+
+def _on_signal(signum, frame) -> None:
+    if _critical:
+        if signum not in _deferred:
+            _deferred.append(signum)
+        return
+    if signum == signal.SIGHUP:
+        # The terminal is gone: a second hang-up must not interrupt the clean-up of the first.
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
+    raise Interrupted(signum)
+
+
+def install_signal_handlers() -> None:
+    for signum in _HANDLED:
+        signal.signal(signum, _on_signal)
+
+
+@contextmanager
+def critical(what: str) -> Iterator[None]:
+    """A step that must not stop half-way (switching the checkouts and the lock, publishing an approval):
+    Ctrl+C, SIGHUP and SIGTERM wait until it is done, and the commands it runs get their own session, so a
+    hang-up of the terminal does not reach them either."""
+    global _critical
+    _critical += 1
+    try:
+        yield
+    except BaseException:
+        _critical -= 1
+        if not _critical and _deferred:
+            # The step's own error is what the administrator needs to see; the signal only stops ops.
+            names = ", ".join(signal.Signals(n).name for n in _deferred)
+            _deferred.clear()
+            out.record(f"{names} received during {what}, which failed; the error is reported")
+        raise
+    else:
+        _critical -= 1
+        if not _critical and _deferred:
+            signum = _deferred.pop(0)
+            _deferred.clear()
+            out.record(f"{signal.Signals(signum).name} received during {what}; it was finished first")
+            _on_signal(signum, None)
+
+
+def in_critical() -> bool:
+    return _critical > 0
 
 
 @dataclass
@@ -38,11 +104,14 @@ class Runner:
         check: bool = True,
         capture: bool = True,
         timeout: Optional[float] = None,
+        may_prompt: bool = False,
     ) -> Result:
+        """may_prompt: the command may ask on the terminal (git push: a host key, a passphrase), so it is
+        not moved to its own session in a critical section."""
         line = "+ " + " ".join(shlex.quote(c) for c in cmd)
         out.record(line)
         if self.verbose or not capture:
-            print(line, file=sys.stderr, flush=True)
+            out.to_terminal(line, sys.stderr)
         if timeout is None:
             timeout = DEFAULT_CAPTURE_TIMEOUT if capture else DEFAULT_STREAM_TIMEOUT
         full_env = None
@@ -58,6 +127,7 @@ class Runner:
                 stdout=subprocess.PIPE if capture else None,
                 stderr=subprocess.PIPE if capture else None,
                 timeout=timeout,
+                start_new_session=in_critical() and not may_prompt,
             )
         except subprocess.TimeoutExpired:
             out.record(f"  timed out after {timeout:.0f}s")

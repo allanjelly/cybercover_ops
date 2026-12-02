@@ -19,8 +19,8 @@ MAIN = "main"
 APPROVED = "approved"
 
 
-def git(ops: Ops, repo: Path, *args: str, check: bool = True, capture: bool = True) -> Result:
-    return ops.r.run(["git", "-C", str(repo), *args], check=check, capture=capture, timeout=600)
+def git(ops: Ops, repo: Path, *args: str, check: bool = True, capture: bool = True, may_prompt: bool = False) -> Result:
+    return ops.r.run(["git", "-C", str(repo), *args], check=check, capture=capture, timeout=600, may_prompt=may_prompt)
 
 
 def fetch(ops: Ops, repo: Path) -> None:
@@ -52,11 +52,19 @@ def changed_files(ops: Ops, repo: Path) -> List[str]:
 
 
 def approval_commits(ops: Ops, repo: Path, ref: str, count: int = 2) -> List[str]:
-    """The newest approval commits reachable from ref, newest first."""
+    """The newest approval commits reachable from ref, newest first. Only the subject counts: `--grep`
+    alone also matches a line in the body of another commit (e.g. a quoted approval)."""
     out = git(
-        ops, repo, "log", "--format=%H", f"--grep=^{APPROVED_PREFIX}", "-n", str(count), ref, check=False
+        ops, repo, "log", "--format=%H %s", f"--grep=^{APPROVED_PREFIX}", "-n", "200", ref, check=False
     ).stdout
-    return out.split()
+    found = []
+    for line in out.splitlines():
+        commit, _, subject = line.partition(" ")
+        if subject.startswith(APPROVED_PREFIX):
+            found.append(commit)
+            if len(found) == count:
+                break
+    return found
 
 
 def is_approval(ops: Ops, repo: Path, ref: str) -> bool:
@@ -64,15 +72,18 @@ def is_approval(ops: Ops, repo: Path, ref: str) -> bool:
     return subject.startswith(APPROVED_PREFIX)
 
 
-def message(lock: Lock, tools: str, now: datetime.datetime) -> str:
+def message(lock: Lock, tools: str, now: datetime.datetime, accepted: Optional[List[str]] = None) -> str:
     record = lock.test_record or {}
     short = ", ".join(f"{name} {lock.repos[name].commit[:12]}" for name in REPO_NAMES)
     host = socket.gethostname()
-    return (
+    text = (
         f"{APPROVED_PREFIX} {short}, tools {tools[:12]}\n\n"
         f"Tested by ./ops update on {record.get('machine', '?')} at {record.get('date', '?')}.\n"
         f"Approved on {host} at {now.strftime('%Y-%m-%d %H:%M UTC')}.\n"
     )
+    if accepted:
+        text += "\nAccepted warnings:\n" + "".join(f"- {line}\n" for line in accepted)
+    return text
 
 
 def commit_and_publish(ops: Ops, repo: Path, lock_name: str, text: str) -> str:
@@ -85,7 +96,7 @@ def commit_and_publish(ops: Ops, repo: Path, lock_name: str, text: str) -> str:
     commit = rev(ops, repo, "HEAD")
     if not commit:
         raise OpsError("The approval commit was not created")
-    res = git(ops, repo, "push", "--quiet", "origin", f"HEAD:{MAIN}", f"HEAD:{APPROVED}", check=False)
+    res = git(ops, repo, "push", "--quiet", "origin", f"HEAD:{MAIN}", f"HEAD:{APPROVED}", check=False, may_prompt=True)
     if res.returncode:
         detail = (res.stderr or res.stdout).strip()
         raise OpsError(

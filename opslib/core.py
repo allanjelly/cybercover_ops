@@ -87,6 +87,15 @@ EXITS_BY_DESIGN = {
     # artemis/autoarchiver/autoarchiver.py: archives once, sleeps the interval, exits.
     "autoarchiver": ("AUTOARCHIVER_INTERVAL_SECONDS", 3600),
 }
+# Every Artemis scanning module (artemis/module_base.py) exits after this much running time, against slow
+# memory leaks, and Docker starts it again: one restart per period is by design.
+MODULE_RUN_LIMIT = ("MAX_MODULE_TASK_PROCESSING_TIME__SECONDS", 24 * 3600)
+# Karton services that are not Artemis scanning modules (no run limit).
+NOT_MODULES = {"karton-system", "karton-dashboard", "karton-logger"}
+
+
+def is_scanning_module(service: str) -> bool:
+    return service.startswith("karton") and service not in NOT_MODULES
 
 
 def parse_docker_time(value: str) -> Optional[datetime.datetime]:
@@ -168,27 +177,48 @@ class Ops:
             raise OpsError(f"{self.dir / '.env'} does not exist: copy env.example and configure it first")
 
     def env_value(self, key: str) -> Optional[str]:
+        """The value Docker Compose uses: the last line that sets the key."""
         path = self.dir / ".env"
         if not path.exists():
             return None
+        found = None
         for line in path.read_text().splitlines():
             k, sep, value = line.partition("=")
             if sep and k.strip() == key:
-                return value.strip().strip("'\"")
-        return None
+                found = value.strip().strip("'\"")
+        return found
+
+    def _interval(self, setting) -> int:
+        key, default = setting
+        raw = self.env_value(key)
+        return int(raw) if raw and raw.isdigit() and int(raw) > 0 else default
 
     def allowed_restarts(self, c: "Container", now: datetime.datetime) -> int:
-        """Restarts that are normal for this container: about one per interval for EXITS_BY_DESIGN."""
-        if c.service not in EXITS_BY_DESIGN or c.created is None:
+        """Restarts that are normal for this container in its life: about one per interval for
+        EXITS_BY_DESIGN, one per run limit for the scanning modules (counted up to its last start)."""
+        if c.created is None:
             return 0
-        key, default = EXITS_BY_DESIGN[c.service]
-        raw = self.env_value(key)
-        interval = int(raw) if raw and raw.isdigit() and int(raw) > 0 else default
-        return int((now - c.created).total_seconds() // interval) + 1
+        if c.service in EXITS_BY_DESIGN:
+            interval = self._interval(EXITS_BY_DESIGN[c.service])
+            return int((now - c.created).total_seconds() // interval) + 1
+        if is_scanning_module(c.service) and c.started is not None:
+            return int((c.started - c.created).total_seconds() // self._interval(MODULE_RUN_LIMIT))
+        return 0
+
+    def module_run_limit(self) -> int:
+        """Seconds after which Artemis restarts each scanning module by design."""
+        return self._interval(MODULE_RUN_LIMIT)
+
+    def state_path(self, name: str) -> Path:
+        """Per-machine state of ops (never committed): cybercover_ops/.state/<name>."""
+        return self.dir / "cybercover_ops" / ".state" / name
 
     def env_warnings(self, lock: Lock) -> List[str]:
         warnings = []
-        for line in (self.dir / ".env").read_text().splitlines():
+        path = self.dir / ".env"
+        if not path.exists():
+            return [f"{path} does not exist: copy env.example and configure it (./ops start refuses without it)"]
+        for line in path.read_text().splitlines():
             key, _, value = line.partition("=")
             if key.strip() == "ARTEMIS_BUILD_IMAGE" and value.strip() not in ("", lock.artemis_image):
                 warnings.append(
@@ -355,7 +385,7 @@ class Ops:
 
     def containers(self) -> List[Container]:
         ids = self.r.run(
-            ["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={PROJECT}"]
+            ["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={self.project}"]
         ).stdout.split()
         if not ids:
             return []

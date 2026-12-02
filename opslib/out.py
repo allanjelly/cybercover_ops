@@ -17,13 +17,28 @@ def _record(line: str) -> None:
         _log.flush()
 
 
+_terminal_gone = False
+
+
+def to_terminal(msg: str, stream: TextIO) -> None:
+    """To the terminal unless it went away (a dropped SSH session): ops then goes on, the log has everything."""
+    global _terminal_gone
+    if _terminal_gone:
+        return
+    try:
+        print(msg, file=stream, flush=True)
+    except OSError:
+        _terminal_gone = True
+        _record("(the terminal went away; output continues in this log only)")
+
+
 def info(msg: str) -> None:
-    print(msg, flush=True)
+    to_terminal(msg, sys.stdout)
     _record(msg)
 
 
 def warn(msg: str) -> None:
-    print(f"WARNING: {msg}", file=sys.stderr, flush=True)
+    to_terminal(f"WARNING: {msg}", sys.stderr)
     _record(f"WARNING: {msg}")
 
 
