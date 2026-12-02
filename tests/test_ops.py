@@ -287,7 +287,7 @@ class StatusTest(unittest.TestCase):
         ops = FakeOps(services=services, images=ids, containers=containers)
         rc, out = quiet(cli.report_status, ops, lock, services)
         self.assertEqual(rc, 1)
-        self.assertIn("restarted 7x", out)
+        self.assertIn("7 restarts in total", out)
         self.assertIn("postgres: image differs from the lock", out)
         self.assertIn("redis: not created", out)
         self.assertIn("karton-api_scanner-1: not part of the current compose files", out)
@@ -786,7 +786,7 @@ class ExpectedRestartsTest(unittest.TestCase):
             looping = FakeOps(services=services, images=images, containers=[self.container("autoarchiver", 40, 2)])
             rc, out = quiet(cli.report_status, looping, lock, services)
             self.assertEqual(rc, 1)
-            self.assertIn("restarted 40x", out)
+            self.assertIn("40 restarts in total", out)
 
 
 class StartupRestartsTest(unittest.TestCase):
@@ -810,19 +810,27 @@ class StartupRestartsTest(unittest.TestCase):
     def test_startup_restart_then_stable_is_a_warning(self):
         rc, out = self.status(1, created_min_ago=40, started_min_ago=36)
         self.assertEqual(rc, 0)
-        self.assertIn("during start-up, running without restarts since", out)
+        self.assertIn("running without restarts since", out)
         self.assertIn("<-- warning", out)
-        self.assertIn("1 restarted during start-up", out)
+        self.assertIn("1 restarted earlier and have run without restarts since", out)
 
     def test_startup_restart_just_now_is_a_problem_with_a_hint(self):
         rc, out = self.status(2, created_min_ago=4, started_min_ago=1)
         self.assertEqual(rc, 1)
-        self.assertIn("run ./ops status again in a few minutes", out)
+        self.assertIn("run ./ops status again later", out)
 
-    def test_restart_after_start_up_is_a_problem(self):
-        rc, out = self.status(1, created_min_ago=300, started_min_ago=50)
+    def test_recent_restart_after_start_up_is_a_problem(self):
+        rc, out = self.status(1, created_min_ago=300, started_min_ago=5)
         self.assertEqual(rc, 1)
-        self.assertIn("restarted 1x (docker logs", out)
+        self.assertIn("last 5 min ago", out)
+
+    def test_recovered_restart_is_a_warning(self):
+        # the test server on 2026-11-30: karton-system lost Redis for a moment 50 minutes ago (2 restarts in
+        # total, one of them older); running since
+        rc, out = self.status(2, created_min_ago=3 * 24 * 60, started_min_ago=50)
+        self.assertEqual(rc, 0)
+        self.assertIn("restarted (2 restarts in total), last at", out)
+        self.assertIn("<-- warning", out)
 
     def test_old_restarts_are_not_a_problem(self):
         # the test server on 2026-11-30: restarted twice 23 hours ago, running since
@@ -831,8 +839,9 @@ class StartupRestartsTest(unittest.TestCase):
         self.assertIn("1 containers restarted only longer ago than 1:00:00", out)
         import datetime
 
-        rc, _ = self.status(2, created_min_ago=2 * 24 * 60, started_min_ago=23 * 60, window=datetime.timedelta(days=1))
-        self.assertEqual(rc, 1, "--since 24h shows it again")
+        rc, out = self.status(2, created_min_ago=2 * 24 * 60, started_min_ago=23 * 60, window=datetime.timedelta(days=1))
+        self.assertEqual(rc, 0)
+        self.assertIn("running without restarts since", out, "--since 24h shows it again, as a warning")
 
     def test_operation_counts_only_its_own_restarts(self):
         rc, out = self.status(2, created_min_ago=2 * 24 * 60, started_min_ago=1, baseline={"c1": 2})

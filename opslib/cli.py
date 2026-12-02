@@ -36,6 +36,9 @@ PROGRESS_EVERY = 30  # seconds between messages while start waits
 # they are only a warning. Docker never resets RestartCount, so without this they would stay a problem.
 STARTUP_WINDOW = datetime.timedelta(minutes=10)
 STABLE_AFTER = datetime.timedelta(minutes=5)
+# A restart after start-up (e.g. a lost connection to Redis) is only a warning once the container has run
+# this long without another one; a crash loop never does.
+RECOVERED_AFTER = datetime.timedelta(minutes=15)
 # Docker's RestartCount only grows. An operation (start, update, apply, rollback) reports the restarts since
 # it began; a plain `status` those of containers that (re)started within this window (--since).
 DEFAULT_WINDOW = "1h"
@@ -264,13 +267,14 @@ def wait(seconds: int) -> None:
 
 
 def classify_restarts(c, now: datetime.datetime) -> str:
-    """"startup-stable": all restarts were during start-up and it has been running for STABLE_AFTER since;
-    "startup-recent": start-up restarts, but the last start is too recent to tell; "restarting": otherwise."""
+    """"recovered": running without a restart since long enough (STABLE_AFTER after restarts during
+    start-up, RECOVERED_AFTER after others); "recent": the last restart is too recent to tell a single
+    failure (e.g. a lost Redis connection) from a crash loop; "restarting": not running or unknown."""
     if c.created is None or c.started is None or c.status != "running":
         return "restarting"
-    if c.started - c.created > STARTUP_WINDOW:
-        return "restarting"
-    return "startup-stable" if now - c.started >= STABLE_AFTER else "startup-recent"
+    during_startup = c.started - c.created <= STARTUP_WINDOW
+    needed = STABLE_AFTER if during_startup else RECOVERED_AFTER
+    return "recovered" if now - c.started >= needed else "recent"
 
 
 def api_check(ops: Ops) -> List[str]:
@@ -352,20 +356,24 @@ def report_status(
         by_design = c.service in EXITS_BY_DESIGN and (c.restart_count <= ops.allowed_restarts(c, now) or recent <= 1)
         if recent and not by_design:
             kind = classify_restarts(c, now)
-            if kind == "startup-stable" and not notes:
+            # Within a window only the last restart's time is known, not how many fell into it.
+            count = f"{recent}x" if baseline is not None else f"({c.restart_count} restarts in total)"
+            at = c.started.astimezone().strftime("%Y-%m-%d %H:%M") if c.started else "?"
+            if kind == "recovered" and not notes:
                 warnings += 1
                 info(
-                    f"  {svc.name}: restarted {recent}x during start-up, running without restarts since "
-                    f"{c.started.astimezone().strftime('%Y-%m-%d %H:%M')} (docker logs --tail=40 {c.name})   <-- warning"
+                    f"  {svc.name}: restarted {count}, last at {at}, running without restarts since "
+                    f"(docker logs --tail=40 {c.name})   <-- warning"
                 )
                 continue
-            if kind == "startup-recent":
+            if kind == "recent":
+                minutes = int((now - c.started).total_seconds() // 60)
                 notes.append(
-                    f"restarted {recent}x during start-up, last start {int((now - c.started).total_seconds())}s ago; "
-                    f"run ./ops status again in a few minutes (docker logs --tail=40 {c.name})"
+                    f"restarted {count}, last {minutes} min ago; run ./ops status again later: if it keeps running, "
+                    f"this becomes a warning (docker logs --tail=40 {c.name})"
                 )
             else:
-                notes.append(f"restarted {recent}x (docker logs --tail=40 {c.name})")
+                notes.append(f"restarted {count} (docker logs --tail=40 {c.name})")
         elif c.restart_count > recent and c.service not in EXITS_BY_DESIGN:
             earlier += 1
         if notes:
@@ -406,7 +414,7 @@ def report_status(
         info("If this followed an update, `./ops stop` and a rollback to the previous lock are the safe way back.")
         return 1
     if warnings:
-        info(f"OK: {ok} services at the lock; {warnings} restarted during start-up and have been stable since.")
+        info(f"OK: {ok} services at the lock; {warnings} restarted earlier and have run without restarts since.")
     else:
         info(f"OK: {ok} services at the lock, none restarting.")
     return 0
