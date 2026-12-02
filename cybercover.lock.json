@@ -3,11 +3,11 @@
   "repos": {
     "Artemis": {
       "url": "https://github.com/CERT-Polska/Artemis/",
-      "commit": "e5e0167b96915e743b0dd2f85fa4b6373f6dea4d"
+      "commit": "84896d2b23f86986a75455b8930a0e7c48fe8458"
     },
     "Artemis-modules-extra": {
       "url": "https://github.com/CERT-Polska/Artemis-modules-extra/",
-      "commit": "3380795e027ae9a1dead276a4fcf8802fac2cb37"
+      "commit": "f8214db81d23d774061b039eaddbec8d38682ce1"
     },
     "cybercover_incremental": {
       "url": "https://github.com/allanjelly/cybercover_incremental.git",
@@ -20,8 +20,8 @@
   },
   "artemis_image": {
     "repository": "certpl/artemis",
-    "tag": "e5e0167b96915e743b0dd2f85fa4b6373f6dea4d",
-    "digest": "sha256:41700a88c51b955761d305d643de63c11b183ce6d40e3415b7f171884c1d8bca"
+    "tag": "84896d2b23f86986a75455b8930a0e7c48fe8458",
+    "digest": "sha256:5887657a26585cbe2eae6f6304b014bedd0f2daa5431a27f27be9df7b861aaac"
   },
   "images": {
     "adobe/s3mock:latest": "sha256:ab01a6946750f451ca215a47e91030695b260e4003b8a5a6201d25029b8fca92",
@@ -33,15 +33,15 @@
   },
   "test_record": {
     "machine": "vps16521",
-    "date": "2026-11-30 13:22 UTC",
+    "date": "2026-12-02 09:17 UTC",
     "result": "passed",
     "versions": {
-      "Artemis": "e5e0167b96915e743b0dd2f85fa4b6373f6dea4d",
-      "Artemis-modules-extra": "3380795e027ae9a1dead276a4fcf8802fac2cb37",
+      "Artemis": "84896d2b23f86986a75455b8930a0e7c48fe8458",
+      "Artemis-modules-extra": "f8214db81d23d774061b039eaddbec8d38682ce1",
       "cybercover_incremental": "57a3aedd43c5b4f41fd08d589e3d77e677885b00",
       "cybercover_reports": "85836777059a7b208abb1af7cd83acaf4af7258a",
-      "certpl/artemis": "sha256:41700a88c51b955761d305d643de63c11b183ce6d40e3415b7f171884c1d8bca"
+      "certpl/artemis": "sha256:5887657a26585cbe2eae6f6304b014bedd0f2daa5431a27f27be9df7b861aaac"
     },
-    "tools": "7f7967e7795efbeb"
+    "tools": "48ea6d720959e512"
   }
 }
